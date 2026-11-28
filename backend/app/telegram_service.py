@@ -80,7 +80,7 @@ class TelegramService:
             verify=_telegram_ssl_context(),
         ) as client:
             response = await client.post(
-                f"https://telegram.org{token}/{method}",
+                f"https://api.telegram.org/bot{token}/{method}",
                 json=payload,
             )
             response.raise_for_status()
@@ -152,7 +152,7 @@ class TelegramService:
                 try:
                     offset, failed_attempts = await asyncio.to_thread(read_checkpoint, bot_id)
                     response = await client.post(
-                        f"https://telegram.org{token}/getUpdates",
+                        f"https://api.telegram.org/bot{token}/getUpdates",
                         json={
                             "offset": offset,
                             "timeout": get_settings().telegram_polling_timeout_seconds,
@@ -392,7 +392,7 @@ class TelegramService:
         if not path:
             return None
         async with httpx.AsyncClient(timeout=60, verify=_telegram_ssl_context()) as client:
-            response = await client.get(f"https://telegram.org{token}/{path}")
+            response = await client.get(f"https://api.telegram.org/file/bot{token}/{path}")
             response.raise_for_status()
             return path, response.content
 
