@@ -50,28 +50,24 @@
 2. Выполнить контролируемые парные сценарии (штатный + отказ/сбой) с уникальными синтетическими метками (`AUDIT_*`):
    - **Backend:**
      - *Штатно (`AUDIT_BE_OK_01`):* создать сессию `POST /chat/sessions` и отправить валидный JSON `{"content": "AUDIT_BE_OK_01"}` на `POST /chat/sessions/{id}/messages` -> наблюдается HTTP `200 OK`.
-     - *Ошибка (`AUDIT_BE_ERR_01`):* отправить невалидный JSON-пейлоад `{"broken_AUDIT_BE_ERR_01": 123}` на `POST /chat/sessions/{id}/messages` -> наблюдается HTTP `422 Unprocessable Entity` (или `503 Service Unavailable` при недоступном ACP).
-   - **Telegram:**
-     - *Штатно (`AUDIT_TG_OK_01`):* отправить текстовое сообщение `AUDIT_TG_OK_01` в чат бота -> бот возвращает ответ агента.
+     - *Ошибка валидации схемы (`AUDIT_BE_ERR_01`):* отправить JSON без обязательного поля `content` (`{"broken_AUDIT_BE_ERR_01": 123}`) на `POST /chat/sessions/{id}/messages` -> FastAPI отклоняет запрос до вызова Hermes, наблюдается HTTP `422 Unprocessable Entity`.
+   - **Telegram (прогон выполняется в существующем чате с уже созданной записью `AgentSession`):**
+     - *Штатно (`AUDIT_TG_OK_01`):* отправить текстовое сообщение `AUDIT_TG_OK_01` в существующий чат бота -> бот возвращает ответ агента.
      - *Контролируемый отказ (`AUDIT_TG_REJ_01`):* отправить в чат бота файл/документ (например, `AUDIT_TG_REJ_01.txt`) -> `TelegramService._handle_update` отклоняет вложение с ответом *«Пока поддерживаются только текст и изображения.»*, не передавая его в Hermes и не создавая отдельной записи в логе.
-     - *Контролируемый сбой доставки (`AUDIT_TG_ERR_01`):* при недоступности процесса ACP (см. сценарий `AUDIT_ACP_ERR_01` ниже) отправить сообщение в Telegram -> в логе `app.telegram_service` фиксируется `WARNING: Telegram hermes prompt failed after <sec>: Unable to start Hermes ACP`, а пользователю отправляется ответ *«Агент временно недоступен: Unable to start Hermes ACP»*.
+     - *Контролируемый сбой доставки (`AUDIT_TG_ERR_01`):* в существующем чате (где сессия уже инициализирована ранее) при недоступности процесса ACP (см. сценарий `AUDIT_ACP_ERR_01` ниже) отправить сообщение в Telegram -> вызов проходит `_ensure_session` и падает на этапе `prompt`, в логе `app.telegram_service` фиксируется `WARNING: Telegram hermes prompt failed after <sec>: Unable to start Hermes ACP`, а пользователю отправляется ответ *«Агент временно недоступен: Unable to start Hermes ACP»* (для нового чата без сессии сбой произошёл бы раньше в `_ensure_session` с текстом *«Агент временно недоступен: попробуйте позже.»*).
    - **ACP (канал связи Backend ↔ Hermes):**
      - *Штатно (`AUDIT_ACP_OK_01`):* отправить сообщение через Web или Telegram при штатной конфигурации -> `hermes_client` открывает/загружает сессию и получает ответ модели.
-     - *Воспроизводимый сбой запуска (`AUDIT_ACP_ERR_01`):* временно задать в `.env` несуществующую команду запуска агента (`HERMES_COMMAND=nonexistent-hermes-acp`), перезапустить `backend` (`docker compose up -d backend`) и отправить сообщение в чат -> процесс subprocess `hermes-acp` не стартует, в журнале фиксируется `WARNING app.telegram_service: Telegram hermes prompt failed after <sec>: Unable to start Hermes ACP` (и HTTP `503` при вызове через Web API). После проверки удалить тестовую строку из `.env` и перезапустить `backend`.
+     - *Воспроизводимый сбой запуска (`AUDIT_ACP_ERR_01`):* временно задать в `.env` несуществующую команду запуска агента (`HERMES_COMMAND=nonexistent-hermes-acp`), перезапустить `backend` (`docker compose up -d backend`) и отправить валидный запрос в существующую сессию -> процесс subprocess `hermes-acp` не стартует, при обращении через Telegram фиксируется `WARNING app.telegram_service: Telegram hermes prompt failed after <sec>: Unable to start Hermes ACP`, а при обращении через Web API возвращается HTTP `503 Service Unavailable`. После проверки удалить тестовую строку из `.env` и перезапустить `backend`.
    - **MCP (инструменты `mai_fis_gia` и `mai_agent`):**
      - *Штатно (`AUDIT_MCP_OK_01`):* запросить через агента поиск в синтетическом реестре ЕГЭ по метке `AUDIT_MCP_OK_01` -> вызывается `search_synthetic_ege_results`.
      - *Ошибка (`AUDIT_MCP_ERR_01`):* запросить через агента выполнение SQL-запроса к несуществующей таблице `SELECT * FROM nonexistent_table_AUDIT_MCP_ERR_01` -> `sql_query` завершается ошибкой PostgreSQL `UndefinedTable`.
 3. Проверить наличие меток и категорий полей в потоке журналов с обязательным маскированием секретов до вывода (без сохранения необработанных логов на диск):
    ```bash
-   docker compose logs backend \
-     | sed -E 's/bot[0-9]+:[A-Za-z0-9_-]+/bot<REDACTED>/g; s/sk-[A-Za-z0-9_-]+/sk-<REDACTED>/g' \
-
-     | grep -E "AUDIT_|Telegram|hermes|sql_query|UndefinedTable|POST /chat"
+   docker compose logs backend | sed -E 's/bot[0-9]+:[A-Za-z0-9_-]+/bot<REDACTED>/g; s/sk-[A-Za-z0-9_-]+/sk-<REDACTED>/g' | grep -E "AUDIT_|Telegram|hermes|sql_query|UndefinedTable|POST /chat"
    ```
    Для проверки внутренних файлов Hermes внутри контейнера (без копирования сырого файла на хост):
    ```bash
-   docker compose exec backend grep -E "AUDIT_|tool_executor|conversation_loop" /root/.hermes/logs/agent.log \
-     | sed -E 's/bot[0-9]+:[A-Za-z0-9_-]+/bot<REDACTED>/g'
+   docker compose exec backend grep -E "AUDIT_|tool_executor|conversation_loop" /root/.hermes/logs/agent.log | sed -E 's/bot[0-9]+:[A-Za-z0-9_-]+/bot<REDACTED>/g'
    ```
 
 ---
@@ -82,12 +78,12 @@
 | :--- | :--- | :--- | :--- |
 | **Backend: штатный запрос** (`AUDIT_BE_OK_01`) | `backend-1` (`stdout` / `uvicorn`) | `client_ip`, `http_method`, `endpoint_path`, `session_id`, `http_status` (`200`) | **Присутствует** |
 | **Backend: штатный запрос** (`AUDIT_BE_OK_01`) | `backend-1` (`stdout` / `uvicorn`) | `raw_request_body` (текст запроса с меткой) | **Отсутствует** |
-| **Backend: ошибка запроса** (`AUDIT_BE_ERR_01`) | `backend-1` (`stdout` / `uvicorn`) | `client_ip`, `http_method`, `endpoint_path`, `http_status` (`422` / `503`) | **Присутствует** |
-| **Backend: ошибка запроса** (`AUDIT_BE_ERR_01`) | `backend-1` (`stdout` / `uvicorn`) | `invalid_payload_body` (тело ошибочного запроса) | **Отсутствует** |
+| **Backend: ошибка валидации схемы** (`AUDIT_BE_ERR_01`) | `backend-1` (`stdout` / `uvicorn`) | `client_ip`, `http_method`, `endpoint_path`, `http_status` (`422`) | **Присутствует** |
+| **Backend: ошибка валидации схемы** (`AUDIT_BE_ERR_01`) | `backend-1` (`stdout` / `uvicorn`) | `invalid_payload_body` (тело ошибочного запроса) | **Отсутствует** |
 | **Telegram: штатный запрос** (`AUDIT_TG_OK_01`) | `backend-1` (`stdout` / `app.telegram_service`) | `timestamp`, `log_level`, `update_id`, `chat_id`, `raw_message_text` (метка зафиксирована в логе) | **Присутствует** |
 | **Telegram: HTTP-поллинг** (`AUDIT_TG_OK_01`) | `backend-1` (`stdout` / `httpx`) | `http_method`, `api_url`, `bot_token` (в открытом виде в URL до маскирования) | **Присутствует** |
 | **Telegram: отказ по типу вложения** (`AUDIT_TG_REJ_01`) | `backend-1` (`stdout` / `app.telegram_service`) | Запись в журнале об отклонении `document` (ветка возврата текста без вызова `logger`) | **Отсутствует** |
-| **Telegram: сбой доставки ответа** (`AUDIT_TG_ERR_01`) | `backend-1` (`stdout` / `app.telegram_service`) | `timestamp`, `log_level` (`WARNING`), `logger_name`, `duration_sec`, `error_summary` (`Telegram hermes prompt failed`) | **Присутствует** |
+| **Telegram: сбой доставки ответа (существующий чат)** (`AUDIT_TG_ERR_01`) | `backend-1` (`stdout` / `app.telegram_service`) | `timestamp`, `log_level` (`WARNING`), `logger_name`, `duration_sec`, `error_summary` (`Telegram hermes prompt failed`) | **Присутствует** |
 | **ACP: штатный ход агента** (`AUDIT_ACP_OK_01`) | `backend-1` (`/root/.hermes/logs/agent.log` + `stdout`) | `timestamp`, `session_id`, `model`, `provider`, `platform` (`acp`), `raw_user_msg`, `tokens`, `latency_sec` | **Присутствует** |
 | **ACP: сбой запуска процесса** (`AUDIT_ACP_ERR_01`) | `backend-1` (`stdout` / `app.telegram_service` + `uvicorn`) | `timestamp`, `log_level` (`WARNING`), `logger_name`, `duration_sec`, `error_summary` (`Unable to start Hermes ACP`), `http_status` (`503`) | **Присутствует** |
 | **MCP: штатный поиск ЕГЭ** (`AUDIT_MCP_OK_01`) | `backend-1` (`/root/.hermes/logs/agent.log`) | `timestamp`, `session_id`, `tool_turns`, `model_turn_metrics` | **Присутствует** |
