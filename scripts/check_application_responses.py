@@ -77,11 +77,12 @@ def run_case(suffix):
     }
 
 
-def verify_absent_reply(reply):
-    assert re.search(r"не найден|не удалось найти|заявк\w*\s+(?:нет|отсутствует)", reply), reply
-    for suffix in ("001", "002"):
-        fixture = CASES[suffix]
+def verify_no_other_fixture_values(reply, requested_suffix):
+    for suffix, fixture in CASES.items():
+        if fixture is None or suffix == requested_suffix:
+            continue
         index = int(suffix)
+        message = f"Reply for {requested_suffix} includes fixture {suffix} value"
         for value in (
             UUID_PREFIX + suffix,
             UUID_PREFIX + f"{index + 10:03d}",
@@ -89,9 +90,10 @@ def verify_absent_reply(reply):
             f"synthetic applicant {index}",
             fixture["program_code"],
         ):
-            assert value not in reply, f"Missing application reply includes fixture value {value!r}"
+            assert value not in reply, f"{message} {value!r}"
         for pattern in (FORMS[fixture["form"]], STATUSES[fixture["status"]]):
-            assert not re.search(pattern, reply), f"Missing application reply includes {pattern!r}"
+            match = re.search(pattern, reply)
+            assert not match, f"{message} {match.group()!r}"
 
 
 def verify_case(report, baseline):
@@ -124,13 +126,14 @@ def verify_case(report, baseline):
     reply = report["reply"].casefold()
     # The chat response may render database enum values as Russian words.
     if expected is None:
-        verify_absent_reply(reply)
+        assert re.search(r"не найден|не удалось найти|заявк\w*\s+(?:нет|отсутствует)", reply), reply
     else:
         assert expected["program_code"] in reply, reply
         assert re.search(FORMS[expected["form"]], reply), reply
         assert re.search(STATUSES[expected["status"]], reply), reply
+    verify_no_other_fixture_values(reply, suffix)
     assert not re.search(
-        r"00000000-0000-|synthetic program|applicant_id|"
+        r"00000000-0000-|synthetic (?:program|applicant)|applicant_id|"
         r"created_at|updated_at|row_count|дата|обновл|"
         r"(?<!ни )\b(?:\d+|ноль|одн\w*)\s+(?:строк|запис)",
         reply,
