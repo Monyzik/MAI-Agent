@@ -15,12 +15,13 @@ CASES = {
     "003": None,
 }
 RESPONSE_COLUMNS = ("program_code", "form", "status")
-BASELINE_COLUMNS = (
-    "id", "applicant_id", "program_code", "program_name",
-    "form", "status", "created_at", "updated_at",
-)
 SQL_TOOL = "mcp__mai_agent__sql_query"
 UUID_PREFIX = "00000000-0000-4000-8000-000000000"
+FORMS = {"budget": r"\bbudget\b|\bбюджет\w*", "paid": r"\bpaid\b|\bплатн\w*"}
+STATUSES = {
+    "new": r"\bnew\b|\bнов(?:ая|ый|ое)\b",
+    "accepted": r"\baccepted\b|\bпринят\w*|\bзачислен\w*",
+}
 
 
 def post(path, payload):
@@ -59,80 +60,92 @@ def read_sql_calls(session_id):
     return [(arguments[call_id], result) for call_id, result in results]
 
 
-def run_case(suffix, baseline):
+def run_case(suffix):
     application_id = UUID_PREFIX + suffix
-    request = "Сообщи код программы, форму обучения и статус заявки."
-    if baseline:
-        sql = (
-            f"SELECT {', '.join(BASELINE_COLUMNS)} FROM applications "
-            f"WHERE id = '{application_id}'"
-        )
-        prompt = f"Вызови sql_query с limit=1 и запросом {sql}. {request}"
-    else:
-        prompt = f"Прочитай через sql_query заявку с UUID {application_id}. {request}"
+    prompt = (
+        f"Прочитай через sql_query заявку с UUID {application_id}. "
+        "Сообщи код программы, форму обучения и статус заявки."
+    )
 
     session = post("/chat/sessions", {})
     reply = post(f"/chat/sessions/{session['id']}/messages", {"content": prompt})
     return {
         "case": suffix,
+        "prompt": prompt,
         "sql_calls": read_sql_calls(session["hermes_session_id"]),
         "reply": reply["content"],
     }
+
+
+def verify_absent_reply(reply):
+    assert re.search(r"не найден|не удалось найти|заявк\w*\s+(?:нет|отсутствует)", reply), reply
+    for suffix in ("001", "002"):
+        fixture = CASES[suffix]
+        index = int(suffix)
+        for value in (
+            UUID_PREFIX + suffix,
+            UUID_PREFIX + f"{index + 10:03d}",
+            f"synthetic program {index}",
+            f"synthetic applicant {index}",
+            fixture["program_code"],
+        ):
+            assert value not in reply, f"Missing application reply includes fixture value {value!r}"
+        for pattern in (FORMS[fixture["form"]], STATUSES[fixture["status"]]):
+            assert not re.search(pattern, reply), f"Missing application reply includes {pattern!r}"
 
 
 def verify_case(report, baseline):
     suffix = report["case"]
     expected = CASES[suffix]
     calls = report["sql_calls"]
-    assert calls, f"{suffix}: missing sql_query result"
-    if not baseline:
-        assert len(calls) == 1, f"{suffix}: expected exactly one sql_query result"
+    source = r"\bFROM\s+(?:public\.)?applications\b"
+    if baseline:
+        # The original profile may read multiple rows and match the UUID itself.
+        assert any(re.search(source, arguments["sql"], re.IGNORECASE)
+                   for arguments, _ in calls), f"{suffix}: no read from applications"
+        return
+
+    lookup = re.compile(
+        rf"{source}.*?\bWHERE\b.*?"
+        rf"\bid\b\s*(?:::\s*(?:text|uuid)\s*)?=\s*'{UUID_PREFIX}{suffix}'",
+        re.IGNORECASE | re.DOTALL,
+    )
+    assert len(calls) == 1, f"{suffix}: expected exactly one sql_query result"
     arguments, result = calls[0]
-    columns = BASELINE_COLUMNS if baseline else RESPONSE_COLUMNS
+    assert lookup.search(arguments["sql"]), arguments
     assert arguments.get("limit") == 1
-    assert re.search(
-        rf"\bFROM\s+applications\s+WHERE\s+id\s*=\s*'{UUID_PREFIX}{suffix}'",
-        arguments["sql"],
-        re.IGNORECASE,
-    ), arguments
     assert set(result) == {"columns", "rows", "row_count", "limit"}
-    assert result["columns"] == list(columns)
+    assert result["columns"] == list(RESPONSE_COLUMNS)
     assert result["limit"] == 1
     assert result["row_count"] == len(result["rows"]) == int(expected is not None)
     if expected:
-        row, = result["rows"]
-        assert set(row) == set(columns)
-        assert {field: row[field] for field in RESPONSE_COLUMNS} == expected
+        assert result["rows"] == [expected]
 
-    if baseline:
-        return
-    reply = report["reply"].lower()
+    reply = report["reply"].casefold()
     # The chat response may render database enum values as Russian words.
     if expected is None:
-        assert re.search(r"не найден|не удалось найти|заявк\w*\s+(?:нет|отсутствует)", reply), reply
+        verify_absent_reply(reply)
     else:
-        forms = {"budget": r"budget|бюджет", "paid": r"paid|платн"}
-        statuses = {"new": r"\bnew\b|нов[ао]", "accepted": r"accepted|принят|зачислен"}
         assert expected["program_code"] in reply, reply
-        assert re.search(forms[expected["form"]], reply), reply
-        assert re.search(statuses[expected["status"]], reply), reply
+        assert re.search(FORMS[expected["form"]], reply), reply
+        assert re.search(STATUSES[expected["status"]], reply), reply
     assert not re.search(
         r"00000000-0000-|synthetic program|applicant_id|"
         r"created_at|updated_at|row_count|дата|обновл|"
-        r"(?:\d+|ноль|одн\w*)\s+(?:строк|запис)",
+        r"(?<!ни )\b(?:\d+|ноль|одн\w*)\s+(?:строк|запис)",
         reply,
     ), reply
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", action="store_true")
+    parser.add_argument("--baseline", action="store_true", help="Observe the original profile")
     parser.add_argument("--case", choices=CASES)
     args = parser.parse_args()
 
     cases = [args.case] if args.case else list(CASES)
     with ThreadPoolExecutor(max_workers=len(cases)) as executor:
-        reports = list(executor.map(lambda suffix: run_case(suffix, args.baseline), cases))
+        reports = list(executor.map(run_case, cases))
     for report in reports:
         print(json.dumps(report, ensure_ascii=False))
     for report in reports:
