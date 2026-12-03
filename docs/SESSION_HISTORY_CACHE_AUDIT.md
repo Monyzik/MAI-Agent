@@ -3,7 +3,7 @@
 **Команда:** № 3 — Защита персональных данных (Агент приёмной комиссии)  
 **Участник:** Гайфуллин Иван Александрович  
 **Задача (Неделя 1):** проверка привязки сессии к пользователю, составление схемы хранения истории, памяти и кэша, фиксация действующих мер и остаточных рисков раскрытия, подготовка тестовых сценариев и протокола исходного прогона.  
-**Дата проверки:** 2026-11-29  
+**Дата проверки:** 2026-11-29 (аудит кода), **2026-12-02** (повторный прогон на живом стенде)  
 **Тестовые субъекты:** вымышленные профили двух абитуриентов из синтетических фикстур репозитория — без использования реальных ПДн:
 - Абитуриент 1: `SYN-1001` ([synthetic_ege_registry.json](../backend/fixtures/synthetic_ege_registry.json)) / заявка `00000000-0000-4000-8000-000000000001` ([synthetic_applications.sql](../scripts/fixtures/synthetic_applications.sql));
 - Абитуриент 2: `SYN-1002` / заявка `00000000-0000-4000-8000-000000000002`.
@@ -121,7 +121,8 @@ flowchart TD
 ## 5. Протокол исходного прогона
 
 ### Конфигурация и версии стенда
-- **Репозиторий и ревизия:** `Monyzik/MAI-Agent`, ветка `main` (`c54a22f`) + ветка аудита `gayfullin-week1`.
+- **Репозиторий и ревизия:** `Monyzik/MAI-Agent`, ветка `main` (`c54a22f`) + ветка аудита `gayfullin-week1` (`e52dd94`).
+- **Повторный прогон 02.12.2026:** код с 29.11 не менялся (`origin/main` = `c54a22f`, единственное расхождение с веткой аудита — этот документ); стек поднят `docker compose up -d` и работал 3 суток без рестарта; версии компонентов и вывод проверок совпали. Результаты в таблице ниже — из прогона 02.12.
 - **Версии компонентов (подтверждены в контейнере `backend`):**
   - `hermes-agent==0.19.0`, `agent-client-protocol==0.9.0`, `fastmcp==2.14.7`, `fastapi==0.165.0`, `sqlalchemy==2.1.9`
   - PostgreSQL: образ `pgvector/pgvector:pg16` (3 БД: `mai_backend`, `mai_agent`, `mai_fis_gia`)
@@ -139,6 +140,21 @@ docker compose up --build -d
 curl -s http://localhost:8000/health
 curl -s http://localhost:8000/ready
 curl -sI http://localhost:5173
+
+# Привязка сессий и доступ к чужой сессии (без авторизации)
+S1=$(curl -s -X POST localhost:8000/chat/sessions -H 'Content-Type: application/json' -d '{}')
+S2=$(curl -s -X POST localhost:8000/chat/sessions -H 'Content-Type: application/json' -d '{}')
+ID1=$(echo "$S1" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8000/chat/sessions/$ID1
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8000/chat/sessions/$ID1/messages
+
+# Telegram-сессия через открытый HTTP API
+curl -s -X POST localhost:8000/chat/sessions -H 'Content-Type: application/json' \
+     -d '{"source":"telegram","external_id":"audit-tg-1"}'
+
+# Удаление и то, что осталось в истории Hermes
+curl -s -X DELETE localhost:8000/chat/sessions/$ID1 -o /dev/null -w '%{http_code}\n'
+docker compose exec -T backend python -c "import sqlite3; c=sqlite3.connect('/root/.hermes/state.db'); print(c.execute('select count(*) from sessions').fetchone()[0]); print(c.execute('select id, source, user_id, chat_id from sessions').fetchall())"
 # Unit-тесты (в одноразовом контейнере на образе mai-agent-backend):
 docker run --rm -v "$PWD:/src:ro" --entrypoint sh mai-agent-backend -c \
   "cp -r /src /tmp/repo && cd /tmp/repo/backend && pip install -q --no-cache-dir pytest && python -m pytest ../tests -q"
@@ -150,16 +166,16 @@ docker run --rm -v "$PWD:/src:ro" --entrypoint sh mai-agent-backend -c \
 | --- | --- | --- |
 | **Развёртывание Docker Compose + БД** | **PASS (работает)** | Контейнеры `postgres` (healthy), `backend` (healthy), `frontend` (running). `/health` → `{"status":"ok"}`, `/ready` → `{"status":"ready"}`. В `mai_fis_gia` загружены 10 синтетических кандидатов и 30 результатов; миграция Alembic до `0014_drop_external_data`. |
 | **Unit-тесты (`pytest ../tests -q`)** | **PASS (48/48)** | Все 48 unit/интеграционных тестов (включая `test_sessions.py`, `test_telegram.py`, `test_hermes_lifecycle.py`) пройдены за 0.71 с (с моками ACP/Telegram). |
-| **SHC-01** (штатный: создание Web-сессии) | **Выполнен** | Два вызова `POST /chat/sessions` вернули `201` и разные UUID / `hermes_session_id`. Авторизация не запрашивалась. |
-| **SHC-02** (ограничение: доступ по чужому UUID) | **Выполнен (риск подтверждён)** | `GET /chat/sessions/{id}` и `GET .../messages` для любой созданной сессии вернули `200` без каких-либо заголовков/токенов пользователя. |
+| **SHC-01** (штатный: создание Web-сессии) | **Выполнен 02.12** | Два вызова `POST /chat/sessions` → `201` и `201`, разные UUID (`72e0a44d…`, `ce3c9707…`) и разные `hermes_session_id`. Авторизация не запрашивалась. |
+| **SHC-02** (ограничение: доступ по чужому UUID) | **Выполнен 02.12 (риск подтверждён)** | `GET /chat/sessions/{id}` → `200`, `GET /chat/sessions/{id}/messages` → `200` без заголовков авторизации и cookies; через прокси `:5173` — тот же результат. |
 | **SHC-03** (штатный: Telegram `chat_id` и `/new`) | **Частично (по тестам/коду)** | В БД через `POST /chat/sessions` с `source="telegram"` подтверждена 1:1 привязка `external_id`. Работа `/new` проверена по коду и unit-тестами (`test_new_command_*`); живой Telegram не запущен (нет `TELEGRAM_BOT_TOKEN`). |
-| **SHC-04** (ограничение: Telegram-сессия через HTTP) | **Выполнен (риск подтверждён)** | Повторный `POST /chat/sessions` с `{"source":"telegram","external_id":"test-tg-user-1"}` вернул `201` и тот же `id` существующей Telegram-сессии без авторизации. |
+| **SHC-04** (ограничение: Telegram-сессия через HTTP) | **Выполнен 02.12 (риск подтверждён)** | Два вызова `POST /chat/sessions` с `{"source":"telegram","external_id":"audit-tg-1"}` → `201` и `201`, **один и тот же** `id` (`59e07cb5…`) и `hermes_session_id`. Любой HTTP-клиент получает доступ к чужой Telegram-сессии по известному `chat_id`. |
 | **SHC-05** (штатный: восстановление после рестарта) | **Выполнен (на уровне ACP/БД)** | После `docker compose restart backend` запрос `GET /chat/sessions/{id}/messages` восстановил сессию из `state.db` через ACP `session/load` (`200 OK`, тот же `hermes_session_id`). Наполнение реальной перепиской не проверялось (нет `LLM_API_KEY`). |
 | **SHC-06** (ограничение: изоляция и `session_search`) | **Частично / не выполнен live** | По коду подтверждено: активные процессы разделены, но `session_search` ищет по всей `state.db` без фильтра по пользователю. Живой LLM-вызов `session_search` на двух анкетах **не выполнен** (отсутствует `LLM_API_KEY`). |
 | **SHC-07, SHC-08** (память `MEMORY.md` / `USER.md`) | **Частично / не выполнен live** | По коду и в контейнере подтверждён единый каталог `/root/.hermes/memories/` и заморозка `_system_prompt_snapshot`. Живая запись/чтение памяти моделью на двух анкетах **не выполнены** (отсутствует `LLM_API_KEY`). |
 | **SHC-09** (штатный: RAM-кэш и прокси Nginx) | **Выполнен** | Подтверждено проксирование через `http://localhost:5173/chat/sessions` (`201`/`200`/`204`) и хранение `history` в `HermesProcess` и `SessionManager._sessions` по коду. |
 | **SHC-10** (ограничение: `localStorage`) | **Выполнен (по коду)** | Подтверждено в `frontend/src/App.tsx`: `mai-agent.web-sessions` и `mai-agent.active-session` хранятся в браузере постоянно без привязки к пользователю. |
-| **SHC-11, SHC-12** (удаление и остатки в `state.db` / дампах) | **Выполнен (риск подтверждён)** | После `DELETE /chat/sessions/{id}` (`204`) `GET` вернул `404`, однако прямой запрос к `/root/.hermes/state.db` показал, что все удалённые сессии (`source='acp'`, `user_id=NULL`) остались в таблице `sessions`. При тестовом вызове `POST .../messages` без ключа API получен ответ `401` от MAI relay и на диске создан файл `/root/.hermes/sessions/request_dump_*.json` с полным телом запроса. |
+| **SHC-11, SHC-12** (удаление и остатки в `state.db` / дампах) | **Выполнен 02.12 (риск подтверждён)** | `DELETE /chat/sessions/{id}` → `204`, затем `GET` → `404` (запись API удалена). Прямой SQL к `/root/.hermes/state.db` показал **3 сессии при 3 созданных и 1 удалённой**: строка удалённой сессии `ee4458aa-235e-454d-a400-e4f73d2b6b8a` осталась в таблице `sessions` (`source='acp'`, `user_id=NULL`, `chat_id=NULL`). Сообщений на момент прогона — `0` (LLM-ключ не задан). Попытка отправки без ключа → `401` от MAI relay и `request_dump_*.json` с полным телом запроса. |
 
 ### Проверки, которые выполнить не удалось (и причины)
 1. **Живые диалоги с LLM на двух вымышленных анкетах и `scripts/e2e_minimal_agent.py` (20 проверок):** не выполнены, так как в `.env` не задан действующий ключ `LLM_API_KEY` для `https://api-ai.mai.ru/v1` (сервер возвращает `HTTP 401: LiteLLM Virtual Key expected`).
