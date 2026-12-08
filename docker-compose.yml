@@ -1,8 +1,7 @@
 services:
   postgres:
     image: pgvector/pgvector:pg16
-    ports:
-      - "5432:5432"
+    networks: [database]
     environment:
       # The service (operational) database only. The agent's own database
       # (mai_agent) and the synthetic ФИС ГИА database (mai_fis_gia) are
@@ -21,31 +20,20 @@ services:
   backend:
     build:
       context: ./backend
+      target: backend
     environment:
       APP_ENV: ${APP_ENV:-development}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-mai_agent}:${POSTGRES_PASSWORD:-change_me}@postgres:5432/${POSTGRES_DB:-mai_backend}
-      ACP_TRANSPORT: ${ACP_TRANSPORT:-stdio}
-      HERMES_COMMAND: ${HERMES_COMMAND:-hermes-acp}
-      HERMES_CWD: ${HERMES_CWD:-/app}
+      ACP_SOCKET: /run/mai-acp/agent.sock
+      HERMES_CWD: /workspace
       ACP_STARTUP_TIMEOUT_SECONDS: ${ACP_STARTUP_TIMEOUT_SECONDS:-180}
       ACP_PROMPT_TIMEOUT_SECONDS: ${ACP_PROMPT_TIMEOUT_SECONDS:-600}
       HERMES_MAX_PROCESSES: ${HERMES_MAX_PROCESSES:-8}
       HERMES_IDLE_TIMEOUT_SECONDS: ${HERMES_IDLE_TIMEOUT_SECONDS:-900}
-      MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-http://backend:8000/mcp}
-      LLM_BASE_URL: ${LLM_BASE_URL:-${QWEN_BASE_URL:-https://api-ai.mai.ru/v1}}
-      LLM_API_KEY: ${LLM_API_KEY:-${QWEN_API_KEY:-}}
-      OPENAI_API_KEY: ${LLM_API_KEY:-${QWEN_API_KEY:-}}
-      HERMES_MODEL: ${HERMES_MODEL:-${QWEN_MODEL:-deepseek-v4.1-flash}}
-      HERMES_BASE_URL: ${HERMES_BASE_URL:-${LLM_BASE_URL:-${QWEN_BASE_URL:-https://api-ai.mai.ru/v1}}}
-      HERMES_REASONING_EFFORT: ${HERMES_REASONING_EFFORT:-low}
-      SSL_CERT_FILE: ${AI_API_CA_BUNDLE:-}
-      REQUESTS_CA_BUNDLE: ${AI_API_CA_BUNDLE:-}
+      MCP_PUBLIC_URL: http://127.0.0.1:8080/mcp
+      MAI_PUBLIC_CA_BUNDLE: /app/certs/mai-api-ca-chain.pem
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_POLLING_TIMEOUT_SECONDS: ${TELEGRAM_POLLING_TIMEOUT_SECONDS:-10}
-      # Hermes' tirith security scanner auto-downloads a binary from GitHub on
-      # first use; the container has no unrestricted egress and the download
-      # hangs the agent turn. Disable it (inherited by hermes-acp via env).
-      TIRITH_ENABLED: "false"
     command: ["sh", "-c", "python -m app.init_databases && alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=3).close()"]
@@ -54,14 +42,74 @@ services:
       retries: 12
     ports:
       - "8000:8000"
+    networks: [default, database]
     volumes:
+      - acp_socket:/run/mai-acp:ro
       - ./certs:/app/certs:ro
-      # Hermes session store (state.db) + MEMORY.md: must survive container
-      # recreation so agent sessions and long-term memory persist.
-      - hermes_home:/root/.hermes
     depends_on:
       postgres:
         condition: service_healthy
+      hermes:
+        condition: service_healthy
+
+  hermes:
+    build:
+      context: ./backend
+      target: hermes
+    user: "10001:10001"
+    init: true
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:uid=10001,gid=10001
+    environment:
+      HOME: /home/hermes
+      HERMES_HOME: /home/hermes/.hermes
+      HERMES_MODEL: ${HERMES_MODEL:-${QWEN_MODEL:-deepseek-v4.1-flash}}
+      HERMES_REASONING_EFFORT: ${HERMES_REASONING_EFFORT:-low}
+      HERMES_BASE_URL: http://127.0.0.1:8080/v1
+      OPENAI_API_KEY: local-gateway-placeholder
+      TIRITH_ENABLED: "false"
+      PYTHONDONTWRITEBYTECODE: "1"
+    command: ["sh", "-ec", "cp -RT /opt/hermes-profile /home/hermes/.hermes && exec python -m app.hermes_isolation"]
+    volumes:
+      - hermes_state:/home/hermes/.hermes
+      - acp_socket:/run/mai-acp
+      - egress_socket:/run/mai-egress:ro
+    depends_on:
+      hermes-egress:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-S", "/run/mai-acp/agent.sock"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+
+  hermes-egress:
+    build:
+      context: ./backend
+      target: hermes-egress
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:uid=10001,gid=10001
+    command: ["sh", "-ec", "rm -f /run/mai-egress/gateway.sock && exec uvicorn app.hermes_egress:app --uds /run/mai-egress/gateway.sock --no-access-log"]
+    environment:
+      LLM_API_KEY: ${LLM_API_KEY:-${QWEN_API_KEY:-}}
+      AI_API_CA_BUNDLE: ${AI_API_CA_BUNDLE:-/app/certs/mai-api-ca-chain.pem}
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - egress_socket:/run/mai-egress
+      - ./certs:/app/certs:ro
+    healthcheck:
+      test: ["CMD", "test", "-S", "/run/mai-egress/gateway.sock"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
 
   frontend:
     build:
@@ -74,4 +122,12 @@ services:
 
 volumes:
   postgres_data:
-  hermes_home:
+  hermes_state:
+  acp_socket:
+  egress_socket:
+
+networks:
+  database:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated

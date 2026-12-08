@@ -1,10 +1,56 @@
 from html.parser import HTMLParser
+import os
+import ssl
+from typing import Literal
 from urllib.parse import urljoin, urlparse
 
 import httpx
 from lxml import etree, html
 
 from app.config import get_settings
+
+
+AdmissionsPage = Literal["scores", "programs", "tuition", "deadlines", "calendar"]
+_ADMISSIONS_PATHS: dict[AdmissionsPage, str] = {
+    "scores": "/base/score/",
+    "programs": "/base/offers/",
+    "tuition": "/base/tuition-fees/",
+    "deadlines": "/orders/deadlines/",
+    "calendar": "/calendar/",
+}
+_PUBLIC_READ_MAX_BYTES = 8 * 1024 * 1024
+
+
+def read_admissions_page(
+    page: AdmissionsPage, *, transport: httpx.BaseTransport | None = None
+) -> dict[str, str]:
+    if page not in _ADMISSIONS_PATHS:
+        raise ValueError("Unknown MAI admissions page")
+    url = "https://priem.mai.ru" + _ADMISSIONS_PATHS[page]
+    verify = ssl.create_default_context()
+    if ca_bundle := os.environ.get("MAI_PUBLIC_CA_BUNDLE"):
+        verify.load_verify_locations(cafile=ca_bundle)
+    with httpx.Client(
+        timeout=20, trust_env=False, follow_redirects=False,
+        verify=verify, transport=transport,
+    ) as client:
+        with client.stream("GET", url, headers={"Accept": "text/html"}) as response:
+            response.raise_for_status()
+            if response.headers.get("content-type", "").partition(";")[0] not in {
+                "text/html", "application/xhtml+xml"
+            }:
+                raise ValueError("Unexpected content type from MAI admissions site")
+            data = bytearray()
+            for block in response.iter_bytes(chunk_size=65536):
+                data.extend(block)
+                if len(data) > _PUBLIC_READ_MAX_BYTES:
+                    raise ValueError("MAI admissions page is too large")
+            title, text = extract_html_content(
+                data.decode(response.encoding or "utf-8", errors="replace")
+            )
+    if not text:
+        raise ValueError("MAI admissions page contains no readable text")
+    return {"url": url, "title": title or url, "text": text}
 
 
 def extract_html_content(markup: str) -> tuple[str, str]:

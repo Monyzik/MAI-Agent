@@ -6,20 +6,22 @@
 
 | Сервис | Образ | Порт на хосте | Назначение |
 |---|---|---|---|
-| `postgres` | `pgvector/pgvector:pg16` | 5432 | бизнес-данные + pgvector |
-| `backend` | собирается из `backend/` | 8000 | FastAPI: минимальный транспортный мост Web/Telegram ↔ Hermes (ACP), встроенный MCP-сервер (источники данных для агента), Telegram polling. Собственной предметной бизнес-логики нет — решения и действия выполняет Hermes |
+| `postgres` | `pgvector/pgvector:pg16` | — | PostgreSQL + pgvector во внутренней сети |
+| `backend` | собирается из `backend/` | 8000 | FastAPI, MCP-сервер, чтение официальных страниц и Telegram polling |
+| `hermes` | собирается из `backend/` | — | Hermes ACP в отдельном контейнере без сетевых интерфейсов, кроме loopback |
+| `hermes-egress` | собирается из `backend/` | — | HTTPS-клиент модели и внутренний маршрут MCP для Hermes через Unix-сокет |
 | `frontend` | собирается из `frontend/` | 5173 | nginx + React: чат с агентом |
 
-В образе `backend` уже установлены Hermes Agent 0.19 (включая `hermes-acp`) и ACP SDK 0.9 — отдельная установка Hermes на хосте **не нужна**: Backend запускает `hermes-acp` в stdio-режиме внутри собственного контейнера. Профиль Hermes без секретов копируется в образ из `backend/hermes-profile/`, API-ключ приходит только переменной окружения.
+Общая сборка содержит Hermes Agent 0.19 и ACP SDK 0.9. Сервис `hermes` запускает `hermes-acp` в режиме stdio и соединяется с Backend через Unix-сокет. Профиль собирается из `backend/hermes-profile/`. Ключ модели получает только `hermes-egress`.
 
-Целевая архитектура (sessionless): **Hermes — единственный агент** (штатный инструментарий: терминал, файлы, память `MEMORY.md`) и среда выполнения агентных задач; **Backend — минимальный транспортный мост** между Web, Telegram и Hermes через ACP — без собственной предметной бизнес-логики и без самостоятельных решений за агента; **MCP и SQL — внешние источники и инструменты**, доступные Hermes; **Web и Telegram — две поверхности** взаимодействия с одним Hermes, каждая с независимыми сессиями.
+Hermes ведёт диалоги Web и Telegram через ACP. В профиле Compose доступны штатные инструменты памяти, поиска истории и планирования, инструменты реестра и SQL, а также чтение согласованных страниц приёмной комиссии. Описание границ и проверок приведено в [протоколе #29](HERMES_EGRESS.md).
 
 ## Требования к машине
 
-- Docker Desktop (Windows/macOS) или Docker Engine + Compose plugin (Linux), версия Compose v2.
+- Docker Desktop (Windows/macOS) или Docker Engine с поддержкой режима bridge `isolated` и плагином Compose (Linux).
 - Доступ в интернет (сборка образов, вызовы LLM API `api-ai.mai.ru`).
 - ~10–15 ГБ свободного места, 4+ ГБ RAM для комфортной сборки.
-- Свободные порты: 5432, 8000, 5173.
+- Свободные порты 8000 и 5173.
 - Опционально для тестов: Python 3.12+ (unit-тесты и E2E-скрипт).
 
 ## Шаг 1. Клонирование репозитория
@@ -70,10 +72,8 @@ APP_ENV=development
 POSTGRES_DB=mai_backend
 POSTGRES_USER=mai_agent
 POSTGRES_PASSWORD=<свой-пароль>
-LLM_BASE_URL=https://api-ai.mai.ru/v1
 LLM_API_KEY=<ключ MAI API>
 HERMES_MODEL=deepseek-v4.1-flash
-HERMES_BASE_URL=https://api-ai.mai.ru/v1
 HERMES_REASONING_EFFORT=low
 TELEGRAM_BOT_TOKEN=
 ```
@@ -101,7 +101,7 @@ curl http://localhost:8000/health
 docker compose ps
 ```
 
-Все три сервиса должны быть `healthy`/`running`. Веб-интерфейс: **http://localhost:5173**.
+Все пять сервисов должны быть `healthy`/`running`. Веб-интерфейс доступен по адресу **http://localhost:5173**.
 
 ## Шаг 4. Синтетический реестр ЕГЭ (ФИС ГИА)
 
@@ -133,7 +133,7 @@ python -m app.synthetic_ege_registry fixtures/synthetic_ege_registry.json
 1. **Web**: открыть http://localhost:5173 — страница чата без регистрации (сессия создаётся автоматически). Написать вопрос — ответ приходит через Hermes (первый запрос на сессию может занять до минуты: запуск ACP-процесса). Отправить изображение — агент проанализирует его нативным vision.
 2. **Источники данных**: попросить агента показать результаты ЕГЭ тестового участника (например, «Алексей Иванович Иванов», 14.03.2008) — ответ придёт из синтетической ФИС ГИА; попросить перенести данные участника в его собственную БД — агент прочтёт ФИС через MCP и запишет через `sql_query` (таблицы `applicants`/`ege_scores` в БД `mai_agent`).
 3. **Telegram**: отправить боту `/start`, затем вопрос — ответ от того же агента. Команда `/new` начинает новый диалог с чистым контекстом (создаётся новая сессия Hermes, предыдущая история не переносится).
-4. **Восстановление**: после `docker compose restart backend` история диалога восстанавливается — она хранится в хранилище Hermes (volume `hermes_home`), а не в памяти процесса.
+4. **Восстановление.** После `docker compose restart backend` история диалога восстанавливается из тома `hermes_state`.
 
 ## Обновление после изменений в репозитории
 
@@ -144,6 +144,8 @@ docker compose up --build -d
 
 - Миграции применяются автоматически при старте backend.
 - Данные живут в именованном volume `postgres_data` и **не сбрасываются** при пересборке. `docker compose down` без `--volumes` данные сохраняет.
+
+При обновлении с конфигурации, где профиль хранился в `hermes_home`, перенесите данные по [инструкции миграции](HERMES_EGRESS.md#перенос-данных-из-hermes_home) перед первым запуском с существующими привязками сессий.
 - После пересборки фронтенда браузеру не нужно ничего очищать: `index.html` отдаётся с `Cache-Control: no-cache`, ассеты хешируются Vite.
 
 ## Резервное копирование БД
@@ -164,14 +166,14 @@ docker exec -i mai-agent-postgres-1 psql -U mai_agent -d mai_agent < backup_mai_
 
 | Симптом | Причина / решение |
 |---|---|
-| `port is already allocated` при `up` | Освободите занятый порт или измените порт слева в соответствующей записи `ports` файла `docker-compose.yml`. Например, `"5433:5432"` публикует PostgreSQL на 5433. |
+| `port is already allocated` при `up` | Освободите занятый порт либо измените порт слева в записи `ports` для Web или Backend. Для диагностики БД используйте `docker compose exec postgres psql`. |
 | Backend в цикле перезапусков, в логах ошибка миграции | `docker logs mai-agent-backend-1` — обычно видна конкретная причина (например, конфликт ревизий). Миграции транзакционные, БД не повреждается. |
-| Чат отвечает ошибкой про провайдера/модель | Не задан `LLM_API_KEY` в `.env` (после правки — `docker compose up -d backend`). Без ключа Hermes падает на дефолтный провайдер. |
+| Чат отвечает ошибкой про провайдера/модель | Проверьте `LLM_API_KEY` и доверенный CA в `.env`. После правки выполните `docker compose up -d hermes-egress`. |
 | Ошибки TLS при вызовах LLM | Установить `AI_API_CA_BUNDLE=/app/certs/mai-api-ca-chain.pem` в `.env` и пересоздать backend. |
 | Первый ответ чата очень долгий | Это нормальный запуск ACP-процесса (`ACP_STARTUP_TIMEOUT_SECONDS=180`); последующие ответы в сессии быстрее. |
 | Telegram не отвечает | Проверить `TELEGRAM_BOT_TOKEN`; логи: `docker logs mai-agent-backend-1 \| findstr telegram` (Windows) / `grep telegram` (Linux). Polling только в Backend — параллельный polling из других клиентов дублирует сообщения. |
 | Фронтенд «пустой»/старый JS | Жёсткая перезагрузка страницы (Ctrl+Shift+R). Нормально — только что после деплоя браузер мог держать старый `index.html` до обновления кэша. |
-| Нужны логи Hermes | `docker logs mai-agent-backend-1` — ACP-журнал пишется туда же. |
+| Нужны логи Hermes | Журналы профиля находятся в `/home/hermes/.hermes/logs` сервиса `hermes`. |
 
 ## Тесты на новой машине
 
@@ -185,8 +187,8 @@ pip install -e ".[test]"
 python -m pytest ../tests -q
 ```
 
-Сквозной E2E на Compose-стенде (20 проверок: сессии, контекст, MCP-инструменты,
-штатные инструменты Hermes, изоляция сессий, Telegram-привязка; нужен только
+Сквозной E2E на Compose-стенде (сессии, контекст, MCP-инструменты,
+изоляция сессий, Telegram-привязка; нужен только
 Python со стандартной библиотекой):
 
 ```powershell

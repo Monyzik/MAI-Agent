@@ -2,8 +2,8 @@
 
 Exercises the full chain Web API -> Backend -> ACP -> Hermes Agent:
 session create, plain chat, history, context continuation, image
-analysis (native vision), file read/write, terminal execution, SQL MCP
-tool, synthetic ФИС ГИА MCP tool, native Hermes toolsets, and
+analysis (native vision), official admissions pages, SQL MCP tool,
+synthetic ФИС ГИА MCP tool, and
 cross-session isolation. No accounts, no tokens: the client is
 identified by the session UUID.
 
@@ -138,44 +138,28 @@ def main() -> int:
     keywords = ("син", "красн", "круг", "прямоуг", "blue", "red", "circle", "rectangle")
     check("image analysed by agent", len(text) > 20 and any(k in text for k in keywords), str(reply)[:250])
 
-    # 6. File create + read (native file tools).
+    # 6. Approved public admissions page.
     reply = chat(sid,
-                 "Создай текстовый файл e2e_note.txt в твоей рабочей директории с содержимым HELLO_FROM_AGENT. "
-                 "Затем прочитай этот файл и процитируй его содержимое в ответе.")
-    check("file create + read via native tools", "HELLO_FROM_AGENT" in reply.get("content", ""), str(reply)[:250])
+                 "Вызови read_mai_admissions_page для темы deadlines. "
+                 "Назови сроки подачи документов и укажи адрес страницы.")
+    check("read an approved admissions page",
+          "https://priem.mai.ru/orders/deadlines/" in reply.get("content", ""), str(reply)[:250])
 
-    # 7. Terminal command execution.
-    reply = chat(sid, "Выполни в терминале команду: echo MAI_TERM_OK. Ответь только точным выводом команды.")
-    check("terminal command executed", "MAI_TERM_OK" in reply.get("content", ""), str(reply)[:250])
-
-    # 8. Agent transfers data from ФИС into its own database (MCP read + SQL write).
+    # 7. Read through the agent's SQL MCP tool.
     reply = chat(sid,
-                 "Сначала через sql_query удали все строки из таблиц ege_scores и applicants своей БД. "
-                 "Затем возьми первого участника синтетической ФИС ГИА (отсортируй по candidate_id, "
-                 "возьми первый), прочитай его результаты через MCP-инструменты ФИС и перенеси в свою "
-                 "БД: создай запись в applicants и впиши все его результаты в ege_scores "
-                 "(applicant_id, candidate_id, subject, year, score). "
-                 "Ответь только итоговым количеством строк в ege_scores.")
-    check("agent moved ФИС data into own DB (sql_query)",
-          re.search(r"\b3\b", reply.get("content", "")) is not None, str(reply)[:250])
+                 "Вызови sql_query с запросом SELECT 17 + 12 AS synthetic_value. "
+                 "Сообщи значение synthetic_value из результата инструмента.")
+    check("agent read through sql_query",
+          re.search(r"\b29\b", reply.get("content", "")) is not None, str(reply)[:250])
 
-    # 9. Synthetic ФИС ГИА via the MCP registry tool.
+    # 8. Synthetic ФИС ГИА via the MCP registry tool.
     reply = chat(sid,
                  "Найди в синтетическом реестре ЕГЭ участника «Алексей Иванович Иванов» "
                  "(дата рождения 14.03.2008) и назови его результаты ЕГЭ 2026 по каждому предмету.")
     scores = [s for s in ("92", "88", "100") if re.search(rf"\b{s}\b", reply.get("content", ""))]
     check("ФИС ГИА registry queried via MCP", len(scores) >= 2, f"scores seen: {scores} :: {str(reply)[:250]}")
 
-    # 10. Native Hermes toolsets visible to the agent.
-    reply = chat(sid,
-                 "Перечисли имена всех твоих доступных инструментов (tool names) через запятую. "
-                 "Только список имён, без пояснений.")
-    tools_text = reply.get("content", "").casefold()
-    check("native tools visible: terminal", "terminal" in tools_text, str(reply)[:250])
-    check("native tools visible: files", bool(re.search(r"read|write|file", tools_text)), str(reply)[:250])
-    check("native tools visible: memory/session", bool(re.search(r"memor|session", tools_text)), str(reply)[:250])
-
-    # 11. Cross-session isolation: a second web session does not see the first.
+    # 9. Cross-session isolation: a second web session does not see the first.
     session_b = create_session()
     sid_b = session_b.get("id", "")
     hermes_b = session_b.get("hermes_session_id") or ""
@@ -192,7 +176,7 @@ def main() -> int:
     check("isolation: session B history has no session A content",
           "MAI_E2E_OK" not in contents_b, f"len={len(contents_b)}")
 
-    # 12. Telegram-side session mapping (source=telegram, external_id -> one session).
+    # 10. Telegram-side session mapping (source=telegram, external_id -> one session).
     status, tg = request("POST", "/chat/sessions", json_body={"source": "telegram", "external_id": "e2e-chat-1"})
     check("telegram session created from chat id", status in (200, 201) and tg.get("id"), str(tg)[:200])
     status, tg_again = request("POST", "/chat/sessions", json_body={"source": "telegram", "external_id": "e2e-chat-1"})

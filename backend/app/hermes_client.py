@@ -103,7 +103,7 @@ class HermesCallbacks(Client):
 
 @dataclass
 class HermesProcess:
-    process: asyncio.subprocess.Process
+    process: asyncio.subprocess.Process | None
     connection: Any
     callbacks: HermesCallbacks
     session_id: str
@@ -111,6 +111,14 @@ class HermesProcess:
     #: Transcript for UI history: seeded from the session/load replay and
     #: appended to after each prompt turn.
     history: list[dict[str, str]] = field(default_factory=list)
+    stream: asyncio.StreamWriter | None = None
+    reader: asyncio.StreamReader | None = None
+
+    @property
+    def is_running(self) -> bool:
+        if self.stream is not None:
+            return self.reader is not None and not self.stream.is_closing() and not self.reader.at_eof()
+        return self.process is not None and self.process.returncode is None
 
 
 @dataclass
@@ -137,11 +145,18 @@ class HermesClientManager:
             if not entry.users:
                 del self._locks[session_id]
 
-    async def _stop_process(self, process: asyncio.subprocess.Process, connection: Any) -> None:
+    async def _stop_process(
+        self, process: asyncio.subprocess.Process | None, connection: Any,
+        stream: asyncio.StreamWriter | None = None,
+    ) -> None:
         if connection is not None:
             with suppress(Exception):
                 await asyncio.wait_for(connection.close(), timeout=2)
-        if process.returncode is None:
+        if stream is not None:
+            stream.close()
+            with suppress(OSError, TimeoutError):
+                await asyncio.wait_for(stream.wait_closed(), timeout=2)
+        if process is not None and process.returncode is None:
             with suppress(ProcessLookupError):
                 process.terminate()
             try:
@@ -153,39 +168,50 @@ class HermesClientManager:
 
     async def _start(self, session_id: str, hermes_session_id: str | None) -> HermesProcess:
         settings = get_settings()
-        if settings.acp_transport != "stdio":
-            raise HermesUnavailableError("Only ACP stdio transport is supported")
-        try:
-            command = shlex.split(settings.hermes_command)
-        except ValueError as exc:
-            raise HermesUnavailableError("Invalid HERMES_COMMAND") from exc
-        if not command:
-            raise HermesUnavailableError("HERMES_COMMAND is empty")
         cwd = Path(settings.hermes_cwd).resolve()
         if not cwd.is_dir():
             raise HermesUnavailableError(f"Hermes working directory does not exist: {cwd}")
 
+        process = None
+        stream = None
         try:
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                cwd=str(cwd),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-                # ACP JSON lines can include long tool results and image data.
-                limit=50 * 1024 * 1024,
-                env=os.environ.copy(),
-            )
-        except OSError as exc:
+            # ACP JSON lines can contain long tool results and inline images.
+            limit = 50 * 1024 * 1024
+            if settings.acp_socket:
+                reader, stream = await asyncio.open_unix_connection(settings.acp_socket, limit=limit)
+                writer = stream
+            else:
+                if settings.acp_transport != "stdio":
+                    raise HermesUnavailableError("Only ACP stdio transport is supported")
+                command = shlex.split(settings.hermes_command)
+                if not command:
+                    raise HermesUnavailableError("HERMES_COMMAND is empty")
+                allowed_env = (
+                    "PATH", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+                    "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "TMP", "TEMP",
+                    "HERMES_HOME", "HERMES_MODEL", "HERMES_BASE_URL",
+                    "HERMES_REASONING_EFFORT", "TIRITH_ENABLED",
+                )
+                process = await asyncio.create_subprocess_exec(
+                    *command,
+                    cwd=str(cwd),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    limit=limit,
+                    env={name: os.environ[name] for name in allowed_env if name in os.environ},
+                )
+                reader, writer = process.stdout, process.stdin
+        except (OSError, ValueError) as exc:
             raise HermesUnavailableError("Unable to start Hermes ACP") from exc
 
         connection = None
         try:
-            if process.stdin is None or process.stdout is None:
+            if writer is None or reader is None:
                 raise HermesUnavailableError("Hermes ACP process did not expose stdio pipes")
             callbacks = HermesCallbacks()
             connection = connect_to_agent(
-                callbacks, process.stdin, process.stdout, use_unstable_protocol=True
+                callbacks, writer, reader, use_unstable_protocol=True
             )
             timeout = settings.acp_startup_timeout_seconds
             await asyncio.wait_for(
@@ -233,13 +259,14 @@ class HermesClientManager:
                     raise HermesSessionLoadError("Hermes no longer has the stored session")
                 history = list(callbacks.replay)
             return HermesProcess(
-                process, connection, callbacks, hermes_session_id, history=history
+                process, connection, callbacks, hermes_session_id, history=history,
+                stream=stream, reader=reader if stream is not None else None,
             )
         except (HermesUnavailableError, asyncio.CancelledError):
-            await self._stop_process(process, connection)
+            await self._stop_process(process, connection, stream)
             raise
         except Exception as exc:
-            await self._stop_process(process, connection)
+            await self._stop_process(process, connection, stream)
             detail = (
                 "Hermes ACP startup timed out"
                 if isinstance(exc, TimeoutError) else "Hermes ACP startup failed"
@@ -248,7 +275,7 @@ class HermesClientManager:
 
     async def _open(self, session_id: str, previous_id: str | None) -> HermesProcess:
         entry = self._processes.get(session_id)
-        if entry is not None and entry.process.returncode is None:
+        if entry is not None and entry.is_running:
             return entry
         await self._close_unlocked(session_id)
         await self.close_idle()
@@ -355,14 +382,14 @@ class HermesClientManager:
     async def _close_unlocked(self, session_id: str) -> None:
         entry = self._processes.pop(session_id, None)
         if entry is not None:
-            await self._stop_process(entry.process, entry.connection)
+            await self._stop_process(entry.process, entry.connection, entry.stream)
 
     async def close_idle(self) -> None:
         deadline = monotonic() - get_settings().hermes_idle_timeout_seconds
         for session_id, entry in list(self._processes.items()):
             if session_id in self._locks or self._processes.get(session_id) is not entry:
                 continue
-            if entry.process.returncode is not None or entry.last_used <= deadline:
+            if not entry.is_running or entry.last_used <= deadline:
                 async with self._session(session_id):
                     await self._close_unlocked(session_id)
 

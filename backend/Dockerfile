@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.12-slim AS runtime
 
 WORKDIR /app
 
@@ -11,12 +11,18 @@ RUN pip install --no-cache-dir "setuptools>=75" wheel
 # Install Backend and the Hermes adapter together so pip checks their shared dependencies.
 RUN pip install --no-cache-dir --no-build-isolation ".[hermes]" && pip check
 
-# Container Hermes home: model/provider config + the custom-provider override
-# (MAI relay reasoning fix). No secrets — the key arrives via the OPENAI_API_KEY
-# env var (compose). Without this the in-container hermes-acp falls back to the
-# default openrouter provider and every model call fails.
-COPY hermes-profile /root/.hermes
+RUN useradd --uid 10001 --create-home hermes \
+    && install -d -o hermes -g hermes /home/hermes/.hermes /run/mai-acp /run/mai-egress /workspace
 
+FROM runtime AS hermes
+# Keep the shipped profile independent of the writable Hermes state volume.
+COPY hermes-profile /opt/hermes-profile
+COPY app/__init__.py app/hermes_isolation.py ./app/
+
+FROM runtime AS hermes-egress
+COPY app/__init__.py app/hermes_egress.py ./app/
+
+FROM runtime AS backend
 COPY app ./app
 COPY alembic ./alembic
 COPY fixtures ./fixtures
