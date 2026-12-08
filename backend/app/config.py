@@ -11,6 +11,7 @@ class Settings(BaseSettings):
         default="postgresql+psycopg://mai_agent:***@localhost:5432/mai_backend"
     )
     acp_transport: str = "stdio"
+    acp_socket: str | None = None
     hermes_command: str = "hermes-acp"
     hermes_cwd: str = "."
     acp_startup_timeout_seconds: int = 60

@@ -11,11 +11,10 @@ JWT нет, единственная единица пользовательск
 
 ## Архитектура
 
-- **Hermes Agent** — единственный агент: диалог, планирование, штатный
-  инструментарий (терминал, файловая система, работа с файлами, выполнение
-  кода, память `MEMORY.md`, поиск по истории сессий).
+- **Hermes Agent** ведёт диалоги, планирует действия и работает с памятью
+  `MEMORY.md` и историей в отдельном контейнере без внешней сети.
 - **Backend** — минимальный транспортный мост (FastAPI) между Web, Telegram
-  и Hermes через ACP (stdio). Собственной агентной логики не несёт.
+  и Hermes через ACP и Unix-сокет.
 - **Web** — простой чат с агентом (React + TypeScript), без регистрации:
   клиент работает с идентификатором сессии.
 - **Telegram** — чат с тем же агентом; polling выполняется только в Backend.
@@ -31,7 +30,7 @@ JWT нет, единственная единица пользовательск
      applications, ratings, knowledge_*) — `sql_query` (произвольные
      SQL-команды: SELECT, INSERT, UPDATE, DELETE, DDL; 500 строк — лимит
      вывода SELECT); агент сам переносит данные из ФИС в свою БД;
-  3. интернет — собственные инструменты Hermes (терминал, curl, Python).
+  3. согласованные страницы МАИ — `read_mai_admissions_page` по теме.
 
 Хранилище Backend — PostgreSQL, три независимые БД: `mai_backend`
 (служебная: `agent_sessions`, `telegram_checkpoints`), `mai_agent` (своя
@@ -45,6 +44,7 @@ Python, FastAPI, Hermes Agent, ACP, MCP/FastMCP, PostgreSQL, React,
 TypeScript, Docker Compose. Модель — `deepseek-v4.1-flash` через MAI relay
 (`api-ai.mai.ru/v1`, OpenAI-совместимый API).
 
+Настройки сети приведены в [протоколе #29](docs/HERMES_EGRESS.md).
 Полное описание — [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), правила
 работы — [AGENTS.md](AGENTS.md), развёртывание — [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
@@ -62,7 +62,7 @@ TypeScript, Docker Compose. Модель — `deepseek-v4.1-flash` через MA
 │   └── hermes-profile/ # профиль Hermes: config.yaml, SOUL.md, плагины
 ├── frontend/           # React + TypeScript: чат с агентом
 ├── scripts/            # e2e-проверки (e2e_minimal_agent.py)
-├── tests/              # pytest (48 тестов)
+├── tests/              # pytest и синтетическая проверка Compose
 └── docs/               # архитектура, развёртывание, статус
 ```
 
@@ -101,12 +101,12 @@ docker compose exec backend python -m app.synthetic_ege_registry /app/fixtures/s
 ## Проверки
 
 ```bash
-# unit-тесты (48): SQL-инструмент, сессии, Telegram (включая /new),
+# unit-тесты: SQL-инструмент, сессии, Telegram (включая /new),
 # жизненный цикл Hermes, реестр ФИС, ФИС-MCP-инструменты
 cd backend
 python -m pytest ../tests -q
 
-# сквозной E2E (20 проверок, нужен запущенный стек)
+# сквозной E2E (нужен запущенный стек)
 python scripts/e2e_minimal_agent.py
 ```
 
