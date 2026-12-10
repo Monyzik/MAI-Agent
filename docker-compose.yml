@@ -1,8 +1,8 @@
 services:
   postgres:
     image: pgvector/pgvector:pg16
-    ports:
-      - "5432:5432"
+    networks:
+      - data
     environment:
       # The service (operational) database only. The agent's own database
       # (mai_agent) and the synthetic ФИС ГИА database (mai_fis_gia) are
@@ -13,7 +13,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -52,8 +52,9 @@ services:
       interval: 5s
       timeout: 4s
       retries: 12
-    ports:
-      - "8000:8000"
+    networks:
+      - web
+      - data
     volumes:
       - ./certs:/app/certs:ro
       # Hermes session store (state.db) + MEMORY.md: must survive container
@@ -67,7 +68,9 @@ services:
     build:
       context: ./frontend
     ports:
-      - "5173:80"
+      - "127.0.0.1:${MAI_WEB_PORT:-5173}:80"
+    networks:
+      - web
     depends_on:
       backend:
         condition: service_healthy
@@ -75,3 +78,8 @@ services:
 volumes:
   postgres_data:
   hermes_home:
+
+networks:
+  web:
+  data:
+    internal: true

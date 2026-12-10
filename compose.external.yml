@@ -1,0 +1,70 @@
+# Use together with docker-compose.yml. Service ports stay private.
+x-runtime-database-urls: &runtime-database-urls
+  DATABASE_URL: postgresql+psycopg://mai_backend_runtime:${MAI_BACKEND_PASSWORD:?Set MAI_BACKEND_PASSWORD}@postgres:5432/${POSTGRES_DB:-mai_backend}
+  OWN_DATABASE_URL: postgresql+psycopg://mai_agent_runtime:${MAI_AGENT_PASSWORD:?Set MAI_AGENT_PASSWORD}@postgres:5432/mai_agent
+  FIS_DATABASE_URL: postgresql+psycopg://mai_fis_reader:${MAI_FIS_PASSWORD:?Set MAI_FIS_PASSWORD}@postgres:5432/mai_fis_gia
+
+services:
+  postgres:
+    ports: !reset []
+    networks: !override
+      - data
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+
+  db-init:
+    image: ${COMPOSE_PROJECT_NAME}-backend
+    pull_policy: never
+    environment:
+      <<: *runtime-database-urls
+      BACKEND_DATABASE_URL: postgresql+psycopg://mai_backend_runtime:${MAI_BACKEND_PASSWORD:?Set MAI_BACKEND_PASSWORD}@postgres:5432/${POSTGRES_DB:-mai_backend}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-mai_agent}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-mai_backend}
+    command:
+      - sh
+      - -ec
+      - >-
+        python -m app.configure_database_roles --check
+        && env -u OWN_DATABASE_URL -u FIS_DATABASE_URL python -m app.init_databases
+        && alembic upgrade head
+        && python -m app.configure_database_roles
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - data
+
+  backend:
+    ports: !reset []
+    image: ${COMPOSE_PROJECT_NAME}-backend
+    environment:
+      <<: *runtime-database-urls
+      MCP_PUBLIC_URL: http://127.0.0.1:8000/mcp
+      MCP_LOOPBACK_ONLY: "true"
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+
+  frontend:
+    ports: !override
+      - "${MAI_HTTPS_BIND:-0.0.0.0}:${MAI_HTTPS_PORT:-443}:443"
+    volumes:
+      - type: bind
+        source: ./frontend/nginx/tls-listener.conf
+        target: /etc/nginx/mai-agent/listener.conf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MAI_TLS_CERT:?Set MAI_TLS_CERT to the TLS certificate file}
+        target: /etc/nginx/tls/tls.crt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MAI_TLS_KEY:?Set MAI_TLS_KEY to the TLS private key file}
+        target: /etc/nginx/tls/tls.key
+        read_only: true
+        bind:
+          create_host_path: false
+

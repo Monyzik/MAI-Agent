@@ -9,10 +9,8 @@
   (EGE results source); exposed to the agent read-only through the ФИС MCP
   tools.
 
-For non-SQLite URLs the other two databases live on the same Postgres
-server as the service database — only the database name differs (swapped
-in from ``own_db_name`` / ``fis_db_name``). For SQLite (unit tests) all
-three point at the same file.
+External Compose supplies separate runtime URLs. Local Compose derives the
+other two database names from the service URL. SQLite tests use one file.
 """
 
 from collections.abc import Generator
@@ -52,11 +50,15 @@ engine = _make_engine(database_url)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 # The agent's own database (sql_query MCP target).
-own_engine = _make_engine(_url_for_db_name(database_url, settings.own_db_name))
+own_engine = _make_engine(
+    settings.own_database_url or _url_for_db_name(database_url, settings.own_db_name)
+)
 OwnSessionLocal = sessionmaker(bind=own_engine, autoflush=False, autocommit=False)
 
 # Synthetic ФИС ГИА database (ФИС MCP tools target).
-fis_engine = _make_engine(_url_for_db_name(database_url, settings.fis_db_name))
+fis_engine = _make_engine(
+    settings.fis_database_url or _url_for_db_name(database_url, settings.fis_db_name)
+)
 FisSessionLocal = sessionmaker(bind=fis_engine, autoflush=False, autocommit=False)
 
 

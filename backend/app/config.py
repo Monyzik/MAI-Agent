@@ -10,6 +10,8 @@ class Settings(BaseSettings):
     database_url: str = Field(
         default="postgresql+psycopg://mai_agent:***@localhost:5432/mai_backend"
     )
+    own_database_url: str | None = None
+    fis_database_url: str | None = None
     acp_transport: str = "stdio"
     hermes_command: str = "hermes-acp"
     hermes_cwd: str = "."
@@ -18,6 +20,7 @@ class Settings(BaseSettings):
     hermes_max_processes: int = Field(default=8, ge=1)
     hermes_idle_timeout_seconds: int = Field(default=900, ge=1)
     mcp_public_url: str = "http://localhost:8000/mcp"
+    mcp_loopback_only: bool = False
     llm_base_url: str | None = Field(
         default=None, validation_alias=AliasChoices("LLM_BASE_URL", "QWEN_BASE_URL")
     )
@@ -44,7 +47,8 @@ class Settings(BaseSettings):
     # own database (applicants, applications, ege_scores, ratings,
     # knowledge_*) is reachable through the sql_query MCP tool, and the
     # synthetic ФИС ГИА database (EGE results source) through the ФИС MCP
-    # tools. The names below are swapped into the database_url path.
+    # tools. Local Compose derives those connections from database_url if
+    # separate runtime URLs are not configured.
     own_db_name: str = "mai_agent"
     fis_db_name: str = "mai_fis_gia"
 
