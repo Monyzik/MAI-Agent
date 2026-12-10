@@ -1,0 +1,33 @@
+# Include only inputs used by the backend image.
+**
+!pyproject.toml
+!alembic.ini
+!app/**/*.py
+!alembic/**/*.py
+!alembic/script.py.mako
+!fixtures/synthetic_ege_registry.json
+
+# The live Hermes home is a volume. The image carries only the base profile.
+!hermes-profile/config.yaml
+!hermes-profile/SOUL.md
+!hermes-profile/plugins/model-providers/custom/__init__.py
+!hermes-profile/plugins/model-providers/custom/plugin.yaml
+
+**/.git
+**/.hermes
+**/backups
+**/data
+**/exports
+**/logs
+**/screenshots
+**/tmp
+**/uploads
+**/.git/**
+**/.hermes/**
+**/backups/**
+**/data/**
+**/exports/**
+**/logs/**
+**/screenshots/**
+**/tmp/**
+**/uploads/**
