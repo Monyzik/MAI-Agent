@@ -25,6 +25,9 @@ from time import monotonic
 
 from fastapi.encoders import jsonable_encoder
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import Middleware
+from pydantic import ValidationError
 from sqlalchemy import func, select, text
 
 from app.db import FisSessionLocal, OwnSessionLocal
@@ -32,7 +35,33 @@ from app.models import SyntheticEgeCandidate, SyntheticEgeResult
 from app.safe_logging import log_event
 
 logger = logging.getLogger(__name__)
-mcp = FastMCP("MAI-Agent tools")
+
+
+class SafeToolValidation(Middleware):
+    async def on_call_tool(self, context, call_next):
+        try:
+            return await call_next(context)
+        except ValidationError:
+            log_event(
+                logger,
+                logging.INFO,
+                "mcp_tool_call",
+                channel="mcp",
+                outcome="rejected",
+                reason_code="invalid_arguments",
+            )
+            raise ToolError("Invalid tool arguments") from None
+
+
+mcp = FastMCP("MAI-Agent tools", middleware=[SafeToolValidation()], mask_error_details=True)
+
+
+class InvalidToolInput(ToolError, ValueError):
+    """Public validation failure, also understood by direct Python callers."""
+
+
+class CandidateNotFound(InvalidToolInput):
+    """A fixed public message, never the requested candidate identifier."""
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -65,9 +94,7 @@ def search_synthetic_candidates(db, full_name: str, date_of_birth: date) -> dict
         raise ValueError("Full name is required")
     alternate = alternate_full_name_order(needle)
     candidates = db.scalars(
-        select(SyntheticEgeCandidate).where(
-            SyntheticEgeCandidate.date_of_birth == date_of_birth
-        )
+        select(SyntheticEgeCandidate).where(SyntheticEgeCandidate.date_of_birth == date_of_birth)
     )
     matched = []
     for candidate in candidates:
@@ -132,19 +159,19 @@ def search_synthetic_ege_results(full_name: str, date_of_birth: date) -> dict[st
             tool_name="search_synthetic_ege_results",
             duration_ms=int((monotonic() - started_at) * 1000),
         )
-        raise
-    except Exception as exc:
+        raise ToolError("Invalid search arguments") from None
+    except Exception:  # noqa: BLE001 - sanitize at the framework boundary
         log_event(
             logger,
             logging.ERROR,
             "mcp_tool_call",
             channel="mcp",
             outcome="error",
-            reason_code=type(exc).__name__,
+            reason_code="database_error",
             tool_name="search_synthetic_ege_results",
             duration_ms=int((monotonic() - started_at) * 1000),
         )
-        raise
+        raise ToolError("Database operation failed. Please retry later.") from None
     log_event(
         logger,
         logging.INFO,
@@ -157,6 +184,8 @@ def search_synthetic_ege_results(full_name: str, date_of_birth: date) -> dict[st
         duration_ms=int((monotonic() - started_at) * 1000),
     )
     return payload
+
+
 @mcp.tool
 def list_synthetic_ege_candidates(limit: int = 100, offset: int = 0) -> dict[str, object]:
     """List people from the synthetic ФИС ГИА registry (ordered by candidate_id).
@@ -196,18 +225,18 @@ def list_synthetic_ege_candidates(limit: int = 100, offset: int = 0) -> dict[str
                     ],
                 }
             )
-    except Exception as exc:
+    except Exception:  # noqa: BLE001 - sanitize at the framework boundary
         log_event(
             logger,
             logging.ERROR,
             "mcp_tool_call",
             channel="mcp",
             outcome="error",
-            reason_code=type(exc).__name__,
+            reason_code="database_error",
             tool_name="list_synthetic_ege_candidates",
             duration_ms=int((monotonic() - started_at) * 1000),
         )
-        raise
+        raise ToolError("Database operation failed. Please retry later.") from None
     log_event(
         logger,
         logging.INFO,
@@ -246,7 +275,7 @@ def get_synthetic_ege_results(candidate_id: str) -> dict[str, object]:
             tool_name="get_synthetic_ege_results",
             duration_ms=int((monotonic() - started_at) * 1000),
         )
-        raise ValueError("candidate_id is required")
+        raise InvalidToolInput("candidate_id is required")
     try:
         with FisSessionLocal() as db:
             candidate = db.get(SyntheticEgeCandidate, cleaned_id)
@@ -261,7 +290,7 @@ def get_synthetic_ege_results(candidate_id: str) -> dict[str, object]:
                     tool_name="get_synthetic_ege_results",
                     duration_ms=int((monotonic() - started_at) * 1000),
                 )
-                raise ValueError(f"Candidate {cleaned_id} not found in the synthetic registry")
+                raise CandidateNotFound("Candidate not found in the synthetic registry")
             results = db.scalars(
                 select(SyntheticEgeResult)
                 .where(
@@ -276,25 +305,24 @@ def get_synthetic_ege_results(candidate_id: str) -> dict[str, object]:
                     "full_name": candidate.full_name,
                     "date_of_birth": candidate.date_of_birth,
                     "results": [
-                        {"subject": r.subject, "year": r.year, "score": r.score}
-                        for r in results
+                        {"subject": r.subject, "year": r.year, "score": r.score} for r in results
                     ],
                 }
             )
-    except ValueError:
+    except CandidateNotFound:
         raise
-    except Exception as exc:
+    except Exception:  # noqa: BLE001 - sanitize at the framework boundary
         log_event(
             logger,
             logging.ERROR,
             "mcp_tool_call",
             channel="mcp",
             outcome="error",
-            reason_code=type(exc).__name__,
+            reason_code="database_error",
             tool_name="get_synthetic_ege_results",
             duration_ms=int((monotonic() - started_at) * 1000),
         )
-        raise
+        raise ToolError("Database operation failed. Please retry later.") from None
     log_event(
         logger,
         logging.INFO,
@@ -306,6 +334,8 @@ def get_synthetic_ege_results(candidate_id: str) -> dict[str, object]:
         duration_ms=int((monotonic() - started_at) * 1000),
     )
     return payload
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # SQL tool: the agent's own database (mai_agent) — second external data source
 # ─────────────────────────────────────────────────────────────────────────────
@@ -413,22 +443,22 @@ def sql_query(sql: str, limit: int = 100) -> dict[str, object]:
             tool_name="sql_query",
             duration_ms=int((monotonic() - started_at) * 1000),
         )
-        raise
+        raise InvalidToolInput(str(exc)) from None
     try:
         with OwnSessionLocal() as db:
             payload = run_sql(db, statement, limit)
-    except Exception as exc:
+    except Exception:  # noqa: BLE001 - sanitize at the framework boundary
         log_event(
             logger,
             logging.ERROR,
             "mcp_tool_call",
             channel="mcp",
             outcome="error",
-            reason_code=type(exc).__name__,
+            reason_code="database_error",
             tool_name="sql_query",
             duration_ms=int((monotonic() - started_at) * 1000),
         )
-        raise
+        raise ToolError("Database operation failed. Please retry later.") from None
     log_event(
         logger,
         logging.INFO,

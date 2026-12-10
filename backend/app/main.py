@@ -5,7 +5,9 @@ from pathlib import Path
 
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import get_settings
@@ -13,7 +15,7 @@ from app.db import engine
 from app.hermes_client import hermes_manager
 from app.mcp_tools import mcp
 from app.routers import chat
-from app.safe_logging import log_event
+from app.safe_logging import SafeAccessFilter, log_event
 from app.telegram_service import telegram_service
 
 # uvicorn's default logging config covers only "uvicorn*" loggers; without an
@@ -27,6 +29,7 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
+logging.getLogger("uvicorn.access").addFilter(SafeAccessFilter())
 logger = logging.getLogger(__name__)
 settings = get_settings()
 mcp_app = mcp.http_app()
@@ -51,6 +54,49 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    # FastAPI normally echoes the invalid input (including nested objects).
+    return JSONResponse(
+        {"detail": "Проверьте формат и обязательные поля запроса."}, status_code=422
+    )
+
+
+@app.middleware("http")
+async def web_diagnostics(request: Request, call_next):
+    if not request.url.path.startswith("/chat/"):
+        return await call_next(request)
+    try:
+        response = await call_next(request)
+    except SQLAlchemyError:
+        response = JSONResponse({"detail": "База данных временно недоступна."}, status_code=503)
+        reason = "database_error"
+    except Exception:  # noqa: BLE001 - sanitize at the framework boundary
+        # Do not let the ASGI server log request data from an unhandled exception.
+        response = JSONResponse({"detail": "Не удалось обработать запрос."}, status_code=500)
+        reason = "internal_error"
+    else:
+        reason = {
+            422: "invalid_input",
+            413: "image_too_large",
+            503: "hermes_unavailable",
+            502: "empty_response",
+        }.get(response.status_code)
+    status = response.status_code
+    outcome = "error" if status >= 500 else "rejected" if status >= 400 else "success"
+    log_event(
+        logger,
+        logging.WARNING if status >= 400 else logging.INFO,
+        "web_request",
+        channel="web",
+        outcome=outcome,
+        status_code=status,
+        reason_code=reason or (f"http_{status}" if status >= 400 else None),
+    )
+    return response
+
 
 app.include_router(chat.router)
 

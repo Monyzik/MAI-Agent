@@ -4,11 +4,11 @@ from datetime import date
 from unittest.mock import AsyncMock, patch
 
 import pytest
-
 from app import mcp_tools
 from app.hermes_client import HermesClientManager, HermesUnavailableError
 from app.safe_logging import sanitize_fields
 from app.telegram_service import TelegramService
+from fastmcp.exceptions import ToolError
 
 
 def test_allowlist_drops_sensitive_and_unknown_fields() -> None:
@@ -28,8 +28,16 @@ def test_allowlist_drops_sensitive_and_unknown_fields() -> None:
         }
     )
     assert cleaned["event"] == "test_event"
-    assert cleaned["session_id"] == "bot<REDACTED>"
-    for forbidden in ("text", "full_name", "date_of_birth", "candidate_id", "sql", "data", "chat_id"):
+    assert "session_id" not in cleaned
+    for forbidden in (
+        "text",
+        "full_name",
+        "date_of_birth",
+        "candidate_id",
+        "sql",
+        "data",
+        "chat_id",
+    ):
         assert forbidden not in cleaned
 
 
@@ -43,14 +51,22 @@ def test_telegram_logs_success_rejection_and_error_without_dialog_or_secrets(
 
     # 1. Success path
     with (
-        patch.object(service, "_ensure_session", AsyncMock(return_value=("sess-1", "hermes-1"))),
-        patch("app.telegram_service.hermes_manager.prompt", AsyncMock(return_value=("Ответ агента", "hermes-1"))),
+        patch.object(
+            service, "_ensure_session", AsyncMock(return_value=("sess-1", "hermes-1"))
+        ),
+        patch(
+            "app.telegram_service.hermes_manager.prompt",
+            AsyncMock(return_value=("Ответ агента", "hermes-1")),
+        ),
         patch.object(service, "_send", AsyncMock()),
     ):
         asyncio.run(
             service._handle_update(
                 secret_token,
-                {"update_id": 101, "message": {"chat": {"id": 777001}, "text": secret_dialog}},
+                {
+                    "update_id": 101,
+                    "message": {"chat": {"id": 777001}, "text": secret_dialog},
+                },
             )
         )
 
@@ -71,7 +87,9 @@ def test_telegram_logs_success_rejection_and_error_without_dialog_or_secrets(
 
     # 3. Error path (Hermes unavailable)
     with (
-        patch.object(service, "_ensure_session", AsyncMock(return_value=("sess-1", "hermes-1"))),
+        patch.object(
+            service, "_ensure_session", AsyncMock(return_value=("sess-1", "hermes-1"))
+        ),
         patch(
             "app.telegram_service.hermes_manager.prompt",
             AsyncMock(side_effect=HermesUnavailableError("ACP down")),
@@ -81,7 +99,10 @@ def test_telegram_logs_success_rejection_and_error_without_dialog_or_secrets(
         asyncio.run(
             service._handle_update(
                 secret_token,
-                {"update_id": 103, "message": {"chat": {"id": 777001}, "text": secret_dialog}},
+                {
+                    "update_id": 103,
+                    "message": {"chat": {"id": 777001}, "text": secret_dialog},
+                },
             )
         )
 
@@ -97,6 +118,8 @@ def test_telegram_logs_success_rejection_and_error_without_dialog_or_secrets(
     assert "anketa_secret.pdf" not in logs
     assert secret_token not in logs
     assert "777001" not in logs
+
+
 def test_mcp_tools_logs_success_rejection_and_error_without_applicant_data(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -112,7 +135,11 @@ def test_mcp_tools_logs_success_rejection_and_error_without_applicant_data(
         def __exit__(self, exc_type, exc, tb):
             return False
 
-    search_fn = getattr(mcp_tools.search_synthetic_ege_results, "fn", mcp_tools.search_synthetic_ege_results)
+    search_fn = getattr(
+        mcp_tools.search_synthetic_ege_results,
+        "fn",
+        mcp_tools.search_synthetic_ege_results,
+    )
     sql_fn = getattr(mcp_tools.sql_query, "fn", mcp_tools.sql_query)
 
     # 1. Success path
@@ -129,7 +156,9 @@ def test_mcp_tools_logs_success_rejection_and_error_without_applicant_data(
                         "candidate_id": "SYN-9001",
                         "full_name": secret_name,
                         "date_of_birth": secret_dob,
-                        "results": [{"subject": "Математика", "year": 2026, "score": 94}],
+                        "results": [
+                            {"subject": "Математика", "year": 2026, "score": 94}
+                        ],
                     }
                 ],
             },
@@ -145,7 +174,7 @@ def test_mcp_tools_logs_success_rejection_and_error_without_applicant_data(
     with (
         patch.object(mcp_tools, "OwnSessionLocal", return_value=DummyContext()),
         patch.object(mcp_tools, "run_sql", side_effect=RuntimeError("db failure")),
-        pytest.raises(RuntimeError),
+        pytest.raises(ToolError),
     ):
         sql_fn(secret_sql)
 
@@ -164,7 +193,9 @@ def test_mcp_tools_logs_success_rejection_and_error_without_applicant_data(
     assert "applicants" not in logs
 
 
-def test_acp_client_logs_rejection_without_payload(caplog: pytest.LogCaptureFixture) -> None:
+def test_acp_client_logs_rejection_without_payload(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     caplog.set_level(logging.INFO)
     manager = HermesClientManager()
     with (
@@ -178,3 +209,224 @@ def test_acp_client_logs_rejection_without_payload(caplog: pytest.LogCaptureFixt
     assert "channel=acp" in caplog.text
     assert "outcome=rejected" in caplog.text
     assert "reason_code=unsupported_transport" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "case,status,code",
+    [
+        ("success", 200, None),
+        ("invalid", 422, "invalid_input"),
+        ("model", 503, "hermes_unavailable"),
+        ("db", 503, "database_error"),
+    ],
+)
+def test_web_diagnostics(client, caplog, case, status, code):
+    from app.hermes_client import hermes_manager
+    from sqlalchemy.exc import OperationalError
+
+    caplog.set_level(logging.INFO)
+    marker = "AUDIT_PRIVATE_WEB"
+    with patch.object(
+        hermes_manager, "start_session", return_value="private_hermes_id"
+    ):
+        sid = client.post("/chat/sessions", json={}).json()["id"]
+    caplog.clear()
+    payload = {"broken": marker} if case == "invalid" else {"content": marker}
+    error = {
+        "model": HermesUnavailableError(marker),
+        "db": OperationalError(marker, {}, Exception(marker)),
+    }.get(case)
+    with patch.object(
+        hermes_manager,
+        "prompt",
+        side_effect=error,
+        return_value=("OK", "private_hermes_id"),
+    ):
+        response = client.post(f"/chat/sessions/{sid}/messages", json=payload)
+    assert response.status_code == status
+    assert f"status_code={status}" in caplog.text
+    if code:
+        assert f"reason_code={code}" in caplog.text
+    for secret in (marker, sid, "private_hermes_id"):
+        assert secret not in caplog.text + response.text
+
+
+def test_uvicorn_access_formatter_drops_credentials():
+    from app.safe_logging import SafeAccessFilter
+    from uvicorn.logging import AccessFormatter
+
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        "",
+        1,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1", "POST", "/chat/sessions/PRIVATE?token=SECRET", "1.1", 422),
+        None,
+    )
+    assert SafeAccessFilter().filter(record)
+    text = AccessFormatter("%(request_line)s %(status_code)s", use_colors=False).format(
+        record
+    )
+    assert "422" in text and "/chat/*" in text
+    assert "PRIVATE" not in text and "SECRET" not in text
+
+
+@pytest.mark.parametrize("case", ["ok", "too_large", "api", "model"])
+def test_photo_caption_and_errors(case, caplog):
+    import httpx
+
+    marker = "AUDIT_PRIVATE_PHOTO"
+    caplog.set_level(logging.INFO)
+    service = TelegramService()
+    photo = {"file_id": marker, "file_size": 10**10 if case == "too_large" else 4}
+    message = {"chat": {"id": 123456789}, "caption": marker, "photo": [photo]}
+    with (
+        patch.object(service, "_send") as send,
+        patch.object(
+            service, "_ensure_session", return_value=("private_session", "private_acp")
+        ),
+        patch.object(
+            service,
+            "_download_file",
+            return_value=("x.jpg", b"data"),
+            side_effect=httpx.ConnectError(marker) if case == "api" else None,
+        ),
+        patch(
+            "app.telegram_service.hermes_manager.prompt",
+            return_value=("OK", "private_acp"),
+            side_effect=HermesUnavailableError(marker) if case == "model" else None,
+        ) as prompt,
+    ):
+        asyncio.run(
+            service._handle_update("token", {"update_id": 1, "message": message})
+        )
+    send.assert_awaited_once()
+    assert prompt.await_count == int(case in {"ok", "model"})
+    assert ("OK" == send.await_args.args[-1]) == (case == "ok")
+    expected = {
+        "ok": "event=telegram_message_reply",
+        "too_large": "image_too_large",
+        "api": "photo_download_failed",
+        "model": "hermes_unavailable",
+    }[case]
+    assert expected in caplog.text
+    for secret in (marker, "123456789", "private_session", "private_acp"):
+        assert secret not in caplog.text + send.await_args.args[-1]
+
+
+@pytest.mark.parametrize(
+    "tool,arguments,code",
+    [
+        ("sql_query", {"sql": "SELECT * FROM AUDIT_PRIVATE_TABLE"}, "database_error"),
+        (
+            "sql_query",
+            {"sql": "SELECT 1", "limit": "AUDIT_PRIVATE_LIMIT"},
+            "invalid_arguments",
+        ),
+        (
+            "get_synthetic_ege_results",
+            {"candidate_id": "AUDIT_PRIVATE_ID"},
+            "candidate_not_found",
+        ),
+    ],
+)
+def test_fastmcp_wire_error(tool, arguments, code, caplog, capsys):
+    from fastmcp import Client
+
+    async def scenario():
+        async with Client(mcp_tools.mcp) as client:
+            return await client.call_tool(tool, arguments, raise_on_error=False)
+
+    caplog.set_level(logging.INFO)
+    result = asyncio.run(scenario())
+    captured = capsys.readouterr()
+    assert result.is_error
+    assert f"reason_code={code}" in caplog.text
+    assert (
+        "AUDIT_PRIVATE"
+        not in str(result.content) + captured.out + captured.err + caplog.text
+    )
+
+
+def test_hermes_record_factory_drops_context_and_traceback(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from app.safe_acp import install_safe_logging
+
+    # The base backend test extra does not require a Hermes installation.
+    monkeypatch.setitem(sys.modules, "hermes_logging", SimpleNamespace())
+    original = logging.getLogRecordFactory()
+    try:
+        install_safe_logging()
+        try:
+            raise RuntimeError("PRIVATE_FAILURE")
+        except RuntimeError:
+            record = logging.getLogger("agent.PRIVATE_ID").makeRecord(
+                "agent.PRIVATE_ID",
+                logging.ERROR,
+                "",
+                1,
+                "msg=%s",
+                ("PRIVATE_BODY",),
+                sys.exc_info(),
+            )
+        formatted = logging.Formatter("%(name)s%(session_tag)s %(message)s").format(
+            record
+        )
+        assert "PRIVATE" not in formatted
+        assert "channel=acp severity=ERROR" in formatted
+    finally:
+        logging.setLogRecordFactory(original)
+
+
+def test_failed_telegram_delivery_retains_retry_status(caplog):
+    import httpx
+
+    caplog.set_level(logging.INFO)
+    service = TelegramService()
+    request = httpx.Request(
+        "POST", "https://example.invalid/botPRIVATE_TOKEN/sendMessage"
+    )
+    error = httpx.HTTPStatusError(
+        "PRIVATE_BODY", request=request, response=httpx.Response(503, request=request)
+    )
+    update = {"update_id": 42, "message": {"chat": {"id": 101}, "text": "/help"}}
+    with (
+        patch.object(service, "_post", side_effect=error),
+        patch("app.telegram_service.save_checkpoint") as save,
+    ):
+        assert asyncio.run(
+            service._process_updates("PRIVATE_TOKEN", "id", [update], 42, 0)
+        ) == (42, 1)
+    save.assert_called_once_with("id", 42, 1)
+    assert "reason_code=telegram_api_failed" in caplog.text
+    assert "status_code=503" in caplog.text
+    assert "PRIVATE" not in caplog.text
+
+
+def test_acp_executor_error_text_is_not_a_chat_answer(caplog):
+    from types import SimpleNamespace
+
+    manager = HermesClientManager()
+    messages = []
+
+    async def fail(**kwargs):
+        messages.append("Error: PRIVATE_PAYLOAD")
+        return SimpleNamespace(stop_reason="end_turn")
+
+    entry = SimpleNamespace(
+        callbacks=SimpleNamespace(messages=messages),
+        session_id="PRIVATE_ACP",
+        connection=SimpleNamespace(prompt=fail),
+        history=[],
+    )
+    with (
+        patch.object(manager, "_open", return_value=entry),
+        pytest.raises(HermesUnavailableError) as caught,
+    ):
+        asyncio.run(manager.prompt("PRIVATE_WEB", "PRIVATE_ACP", "PRIVATE_PROMPT"))
+    assert not entry.history
+    assert "reason_code=model_failed" in caplog.text
+    assert "PRIVATE" not in caplog.text + str(caught.value)
