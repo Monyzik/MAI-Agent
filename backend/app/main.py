@@ -7,6 +7,8 @@ from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from fastapi import FastAPI, HTTPException
 from sqlalchemy.exc import SQLAlchemyError
+from starlette.responses import Response
+from starlette.types import Receive, Scope, Send
 
 from app.config import get_settings
 from app.db import engine
@@ -69,8 +71,16 @@ def readiness() -> dict[str, str]:
     return {"status": "ready"}
 
 
+async def local_mcp_app(scope: Scope, receive: Receive, send: Send) -> None:
+    peer = scope.get("client")
+    if scope["type"] == "http" and (peer is None or peer[0] not in {"127.0.0.1", "::1"}):
+        await Response(status_code=404)(scope, receive, send)
+        return
+    await mcp_app(scope, receive, send)
+
+
 try:
-    app.mount("/", mcp_app)
+    app.mount("/", local_mcp_app if settings.mcp_loopback_only else mcp_app)
 except AttributeError:
     # FastMCP versions without HTTP mounting can still run the registered tools separately.
     pass

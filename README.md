@@ -76,9 +76,10 @@ Copy-Item .env.example .env   # вставить LLM_API_KEY, при необх�
 docker compose up --build -d
 ```
 
-При старте Backend автоматически применяет миграции Alembic. Веб-интерфейс —
-**http://localhost:5173**, backend — `http://localhost:8000`
-(`GET /ready` — проверка готовности и текущей ревизии схемы).
+При старте Backend автоматически применяет миграции Alembic. Локальный
+веб-чат доступен на **http://localhost:5173**. Порты Backend и PostgreSQL
+публикуются на loopback только с дополнительным `compose.dev.yml`.
+Для общего стенда используйте [внешний HTTPS-профиль](docs/EXTERNAL_PERIMETER.md).
 
 Telegram стартует при заданном `TELEGRAM_BOT_TOKEN`; команды бота:
 `/start`, `/new` (новый диалог с чистым контекстом), `/help`.
