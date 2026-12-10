@@ -147,19 +147,12 @@ docker compose up --build -d
 - Данные живут в именованном volume `postgres_data` и **не сбрасываются** при пересборке. `docker compose down` без `--volumes` данные сохраняет.
 - После пересборки фронтенда браузеру не нужно ничего очищать: `index.html` отдаётся с `Cache-Control: no-cache`, ассеты хешируются Vite.
 
-## Резервное копирование БД
+## Резервное копирование и восстановление
 
-На сервере PostgreSQL живут три независимые БД: `mai_backend` (служебная),
-`mai_agent` (собственная БД агента), `mai_fis_gia` (синтетическая ФИС ГИА).
-Каждую копируйте отдельно:
-
-```bash
-for db in mai_backend mai_agent mai_fis_gia; do
-  docker exec mai-agent-postgres-1 pg_dump -U mai_agent -d "$db" > "backup_${db}_$(date +%F).sql"
-done
-# восстановление (в пустую БД):
-docker exec -i mai-agent-postgres-1 psql -U mai_agent -d mai_agent < backup_mai_agent_2026-11-24.sql
-```
+Копируйте `mai_backend`, `mai_agent`, `mai_fis_gia` и профиль Hermes отдельно
+в закрытое хранилище вне репозитория. Порядок работы с копиями и проверка
+восстановления на синтетических данных описаны в
+[протоколе публикации и резервного копирования](ARTIFACT_PUBLICATION.md#резервные-копии).
 
 ## Устранение неполадок
 

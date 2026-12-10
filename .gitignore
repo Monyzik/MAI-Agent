@@ -68,21 +68,41 @@ compose.local.yml
 .env
 .env.*
 !.env.example
+.ssh/
+.hermes/
+*.key
+*.pem
+*.pfx
+*.p12
+id_rsa
+id_ed25519
 certs/*
-!certs/mai-api-ca-chain.pem
+!/certs/mai-api-ca-chain.pem
 *.local
 
 # Local databases and data
 *.db
+*.db-*
 *.sqlite
+*.sqlite-*
 *.sqlite3
+*.sqlite3-*
 *.dump
+*.backup
+*.bak
 backup_mai_*.sql
 mai_agent_pre_sessionless_*.sql
+backup/
+backups/
 *.log
 logs/
 data/
+exports/
+screenshots/
+screenshot-*.png
 uploads/
+MEMORY.md
+USER.md
 tmp/
 temp/
 
