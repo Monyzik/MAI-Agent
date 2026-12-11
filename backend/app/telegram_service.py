@@ -490,35 +490,40 @@ class TelegramService:
     ) -> None:
         t0 = datetime.now(UTC)
         has_image = content_blocks is not None
-        session_ids = await self._ensure_session(chat_id)
-        if session_ids is None:
-            await self._send(token, chat_id, "Агент временно недоступен: попробуйте позже.")
-            return
-        app_session_id, hermes_session_id = session_ids
-        prompt_text = with_image_instruction(text) if has_image else text
-        t1 = datetime.now(UTC)
         try:
-            response, used_hermes_session_id = await hermes_manager.prompt(
-                app_session_id,
-                hermes_session_id,
-                prompt_text,
-                content_blocks=content_blocks,
-            )
-        except HermesUnavailableError:
-            duration_ms = int((datetime.now(UTC) - t1).total_seconds() * 1000)
+            async with asyncio.timeout(get_settings().telegram_response_timeout_seconds):
+                session_ids = await self._ensure_session(chat_id)
+                if session_ids is None:
+                    raise HermesUnavailableError("Telegram session unavailable")
+                app_session_id, hermes_session_id = session_ids
+                prompt_text = with_image_instruction(text) if has_image else text
+                response, used_hermes_session_id = await hermes_manager.prompt(
+                    app_session_id,
+                    hermes_session_id,
+                    prompt_text,
+                    content_blocks=content_blocks,
+                )
+        except (TimeoutError, HermesUnavailableError) as exc:
+            duration_ms = int((datetime.now(UTC) - t0).total_seconds() * 1000)
+            timed_out = isinstance(exc, TimeoutError)
             log_event(
                 logger,
                 logging.WARNING,
                 "telegram_message_reply",
                 channel="telegram",
                 outcome="error",
-                reason_code="hermes_unavailable",
+                reason_code="response_timeout" if timed_out else "hermes_unavailable",
                 has_text=True,
                 has_image=has_image,
                 text_length=len(text),
                 duration_ms=duration_ms,
             )
-            await self._send(token, chat_id, "Агент временно недоступен. Попробуйте позже.")
+            message = (
+                "Агент не успел ответить. Попробуйте ещё раз."
+                if timed_out
+                else "Агент временно недоступен. Попробуйте позже."
+            )
+            await self._send(token, chat_id, message)
             return
         if used_hermes_session_id and used_hermes_session_id != hermes_session_id:
             self._rebind_session(app_session_id, used_hermes_session_id)

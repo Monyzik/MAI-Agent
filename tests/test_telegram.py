@@ -342,3 +342,48 @@ def test_new_command_end_to_end_with_real_manager(client, monkeypatch):
     # The next message landed in the NEW Hermes session.
     assert second_hermes_id == f"hermes-real-{connections[1].number}"
     assert first_hermes_id == f"hermes-real-{connections[0].number}"
+
+
+def test_slow_hermes_turn_times_out_and_next_update_is_processed(client, monkeypatch, caplog):
+    import asyncio
+
+    _mock_hermes(monkeypatch)
+    fake = FakeBotAPI()
+    _install_fake_bot(monkeypatch, fake)
+    monkeypatch.setattr(
+        tg_module, "get_settings", lambda: SimpleNamespace(telegram_response_timeout_seconds=0.01)
+    )
+    cancelled = False
+
+    async def slow_prompt(*args, **kwargs):
+        nonlocal cancelled
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled = True
+
+    monkeypatch.setattr(hermes_manager, "prompt", slow_prompt)
+    checkpoints = []
+    monkeypatch.setattr(tg_module, "save_checkpoint", lambda *args: checkpoints.append(args))
+    updates = [
+        _update(10, 777, text="synthetic closed field"),
+        {
+            "update_id": 11,
+            "message": {"chat": {"id": 777}, "document": {"file_name": "audit.txt"}},
+        },
+    ]
+
+    async def process():
+        return await asyncio.wait_for(
+            tg_module.telegram_service._process_updates("token", "bot", updates, 10, 0), 2
+        )
+
+    assert asyncio.run(process()) == (12, 0)
+    assert cancelled
+    assert checkpoints == [("bot", 11, 0), ("bot", 12, 0)]
+    assert fake.sent == [
+        "Агент не успел ответить. Попробуйте ещё раз.",
+        "Пока поддерживаются только текст и изображения.",
+    ]
+    assert "reason_code=response_timeout" in caplog.text
+    assert "synthetic closed field" not in caplog.text
