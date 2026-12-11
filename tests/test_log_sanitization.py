@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from datetime import date
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 import pytest
 from app import mcp_tools
@@ -430,3 +430,56 @@ def test_acp_executor_error_text_is_not_a_chat_answer(caplog):
     assert not entry.history
     assert "reason_code=model_failed" in caplog.text
     assert "PRIVATE" not in caplog.text + str(caught.value)
+
+
+def test_telegram_get_file_error_replies_safely_and_advances_queue(caplog):
+    import json
+
+    import httpx
+
+    caplog.set_level(logging.INFO)
+    service = TelegramService()
+    token = "PRIVATE_TOKEN"
+    marker = "PRIVATE_PAYLOAD"
+    sent = []
+    calls = []
+
+    async def post(request):
+        method = request.url.path.rsplit("/", 1)[-1]
+        calls.append(method)
+        if method == "getFile":
+            return httpx.Response(400, json={"ok": False, "description": marker})
+        sent.append(json.loads(request.content)["text"])
+        return httpx.Response(200, json={"ok": True})
+
+    client = httpx.AsyncClient
+    updates = [
+        {
+            "update_id": 41,
+            "message": {"chat": {"id": 101}, "photo": [{"file_id": marker}], "caption": marker},
+        },
+        {"update_id": 42, "message": {"chat": {"id": 101}, "document": {"file_name": marker}}},
+    ]
+    with (
+        patch(
+            "app.telegram_service.httpx.AsyncClient",
+            side_effect=lambda **kwargs: client(transport=httpx.MockTransport(post), **kwargs),
+        ),
+        patch("app.telegram_service.save_checkpoint") as save,
+    ):
+        assert asyncio.run(service._process_updates(token, "audit", updates, 41, 0)) == (43, 0)
+    assert calls == ["getFile", "sendMessage", "sendMessage"]
+    assert save.call_args_list == [call("audit", 42, 0), call("audit", 43, 0)]
+    assert sent == [
+        "Не удалось получить изображение.",
+        "Пока поддерживаются только текст и изображения.",
+    ]
+    for expected in (
+        "event=telegram_photo_download",
+        "reason_code=photo_download_failed",
+        "status_code=400",
+        "reason_code=document_unsupported",
+    ):
+        assert expected in caplog.text
+    assert token not in caplog.text
+    assert marker not in caplog.text
