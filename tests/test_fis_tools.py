@@ -8,7 +8,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from app.db import FisSessionLocal
 from app.mcp_tools import get_synthetic_ege_results, list_synthetic_ege_candidates
 from app.synthetic_ege_registry import (
@@ -36,8 +35,7 @@ def test_list_returns_all_candidates_in_id_order():
     page = list_synthetic_ege_candidates.fn()
     assert page["total"] == 10
     assert [c["candidate_id"] for c in page["candidates"]] == [f"SYN-{1000 + i}" for i in range(1, 11)]
-    assert page["candidates"][0]["full_name"] == "Алексей Иванович Иванов"
-    assert page["candidates"][0]["date_of_birth"] == "2008-03-14"
+    assert all(set(candidate) == {"candidate_id"} for candidate in page["candidates"])
 
 
 def test_list_pagination():
@@ -59,8 +57,7 @@ def test_list_pagination():
 def test_get_results_by_candidate_id():
     _seed_registry()
     result = get_synthetic_ege_results.fn("SYN-1001")
-    assert result["candidate_id"] == "SYN-1001"
-    assert result["full_name"] == "Алексей Иванович Иванов"
+    assert set(result) == {"results"}
     assert len(result["results"]) == 3
     for row in result["results"]:
         assert set(row) == {"subject", "year", "score"}
@@ -79,6 +76,6 @@ def test_search_tool_reads_from_fis_database():
 
     _seed_registry()
     result = search_synthetic_ege_results.fn("Иванов Алексей Иванович", "2008-03-14")
-    assert result["match_count"] == 1
-    assert result["matches"][0]["candidate_id"] == "SYN-1001"
-    assert len(result["matches"][0]["results"]) == 3
+    assert set(result) == {"results"}
+    assert result == get_synthetic_ege_results.fn("SYN-1001")
+    assert len(result["results"]) == 3

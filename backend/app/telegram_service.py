@@ -8,10 +8,8 @@ the Hermes gateway's Telegram polling is not used.
 
 import asyncio
 import logging
-import base64
 import ssl
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -19,6 +17,9 @@ import httpx
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from app.chat_images import ChatImageTooLarge, InvalidChatImage, prepare_chat_image
+from app.chat_links import public_chat_links
+from app.chat_privacy import SCORE_IMAGE_INSTRUCTION, minimize_chat_input, needs_score_image_crop
 from app.config import get_settings
 from app.db import SessionLocal
 from app.hermes_client import (
@@ -30,14 +31,6 @@ from app.models import AgentSession
 from app.telegram_checkpoint import read_checkpoint, save_checkpoint
 
 logger = logging.getLogger(__name__)
-
-IMAGE_MIME_BY_SUFFIX = {
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".png": "image/png",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-}
 
 
 def _telegram_ssl_context() -> ssl.SSLContext:
@@ -82,6 +75,7 @@ class TelegramService:
             return data
 
     async def _send(self, token: str, chat_id: str, text: str) -> None:
+        text = public_chat_links(text)
         while text:
             end = min(len(text), 4000)
             if end < len(text):
@@ -89,7 +83,11 @@ class TelegramService:
                 if split >= 0:
                     end = split + 1
             await self._post(
-                token, "sendMessage", {"chat_id": chat_id, "text": text[:end]}
+                token, "sendMessage", {
+                    "chat_id": chat_id,
+                    "text": text[:end],
+                    "link_preview_options": {"is_disabled": True},
+                }
             )
             text = text[end:]
 
@@ -205,15 +203,20 @@ class TelegramService:
         message = update.get("message") or {}
         chat = message.get("chat") or {}
         chat_id = str(chat.get("id", ""))
+        # A group chat shares a Hermes session, so confirmations also need the sender.
+        actor_options = {}
+        if chat.get("type", "private") != "private":
+            sender = (message.get("from") or {}).get("id") if not message.get("sender_chat") else None
+            actor_options["confirmation_actor"] = str(sender) if sender is not None else None
         text = str(message.get("text", "")).strip()
         photos = message.get("photo") or []
         if photos:
             caption = str(message.get("caption", "")).strip()
             logger.info(
-                "Telegram update %s: PHOTO from chat=%s caption=%r",
-                update.get("update_id"), chat_id, caption[:80],
+                "Telegram update %s: PHOTO from chat=%s",
+                update.get("update_id"), chat_id,
             )
-            await self._handle_photo(token, chat_id, photos, caption)
+            await self._handle_photo(token, chat_id, photos, caption, **actor_options)
             return
         if message.get("document") and chat_id:
             await self._send(
@@ -227,8 +230,8 @@ class TelegramService:
             )
             return
         logger.info(
-            "Telegram update %s: TEXT from chat=%s text=%r",
-            update.get("update_id"), chat_id, text[:120],
+            "Telegram update %s: TEXT from chat=%s",
+            update.get("update_id"), chat_id,
         )
 
         if text.startswith("/start"):
@@ -245,7 +248,7 @@ class TelegramService:
         if text.startswith("/new"):
             await self._new_chat(token, chat_id)
             return
-        await self._answer_user_message(token, chat_id, text)
+        await self._answer_user_message(token, chat_id, text, **actor_options)
 
     async def _start_chat(self, token: str, chat_id: str) -> None:
         db = SessionLocal()
@@ -297,9 +300,13 @@ class TelegramService:
             return path, response.content
 
     async def _handle_photo(
-        self, token: str, chat_id: str, photos: list[dict[str, Any]], caption: str
+        self, token: str, chat_id: str, photos: list[dict[str, Any]], caption: str,
+        *, confirmation_actor: str | None = "",
     ) -> None:
         if not chat_id or not photos:
+            return
+        if needs_score_image_crop(caption):
+            await self._send(token, chat_id, SCORE_IMAGE_INSTRUCTION)
             return
         largest = max(photos, key=lambda item: int(item.get("file_size", 0)))
         if int(largest.get("file_size") or 0) > get_settings().max_image_size_bytes:
@@ -309,19 +316,21 @@ class TelegramService:
         if downloaded is None:
             await self._send(token, chat_id, "Не удалось получить изображение.")
             return
-        file_path, content = downloaded
-        filename = Path(file_path).name[:255]
-        mime = IMAGE_MIME_BY_SUFFIX.get(Path(filename).suffix.lower(), "image/jpeg")
-        if mime not in {"image/jpeg", "image/png", "image/webp", "image/gif"}:
-            await self._send(token, chat_id, "Не поддерживаемый тип изображения.")
+        _, content = downloaded
+        try:
+            content_blocks = await asyncio.to_thread(
+                prepare_chat_image, content, get_settings().max_image_size_bytes
+            )
+        except ChatImageTooLarge:
+            await self._send(token, chat_id, "Изображение слишком большое.")
             return
-        content_blocks = {
-            "data": base64.b64encode(content).decode("ascii"),
-            "mime_type": mime,
-        }
+        except InvalidChatImage:
+            await self._send(token, chat_id, "Изображение повреждено или его формат не поддерживается.")
+            return
         await self._answer_user_message(
             token, chat_id, caption or "Проанализируй прикрепленное изображение.",
             content_blocks=content_blocks,
+            confirmation_actor=confirmation_actor,
         )
 
     async def _answer_user_message(
@@ -330,18 +339,22 @@ class TelegramService:
         chat_id: str,
         text: str,
         content_blocks: dict[str, str] | None = None,
+        *,
+        confirmation_actor: str | None = "",
     ) -> None:
         t0 = datetime.now(UTC)
         logger.info(
-            "Telegram answer start: chat=%s with_image=%s text=%r",
-            chat_id, content_blocks is not None, text[:120],
+            "Telegram answer start: chat=%s with_image=%s",
+            chat_id, content_blocks is not None,
         )
         session_ids = await self._ensure_session(chat_id)
         if session_ids is None:
             await self._send(token, chat_id, "Агент временно недоступен: попробуйте позже.")
             return
         app_session_id, hermes_session_id = session_ids
-        prompt_text = with_image_instruction(text) if content_blocks is not None else text
+        prompt_text = minimize_chat_input(text)
+        if content_blocks is not None:
+            prompt_text = with_image_instruction(prompt_text)
         logger.info("Telegram hermes prompt start: session=%s", app_session_id)
         t1 = datetime.now(UTC)
         try:
@@ -350,6 +363,7 @@ class TelegramService:
                 hermes_session_id,
                 prompt_text,
                 content_blocks=content_blocks,
+                **({"confirmation_actor": confirmation_actor} if confirmation_actor != "" else {}),
             )
         except HermesUnavailableError as exc:
             logger.warning(

@@ -13,6 +13,8 @@
 model:
   default: "${HERMES_MODEL}"
   provider: "custom:mai"
+  # The relay model configured for this native image profile must accept image_url.
+  supports_vision: true
 
 agent:
   # Native multimodality: user images (ACP ImageContentBlock -> image_url data
@@ -39,6 +41,8 @@ auxiliary:
     provider: custom:mai
     reasoning_effort: low
   title_generation:
+    # Chat surfaces do not consume Hermes titles. Avoid sending a second copy of the first turn.
+    enabled: false
     provider: custom:mai
     reasoning_effort: low
   session_search:
