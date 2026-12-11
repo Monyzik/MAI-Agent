@@ -1,6 +1,9 @@
 services:
   postgres:
     image: pgvector/pgvector:pg16
+    # Query errors can include SQL and user input in the primary message.
+    # MCP records an application-side error code. Keep PostgreSQL lifecycle logs.
+    command: ["postgres", "-c", "log_min_messages=log", "-c", "log_min_error_statement=panic"]
     ports:
       - "5432:5432"
     environment:
