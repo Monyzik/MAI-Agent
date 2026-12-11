@@ -105,17 +105,8 @@ git diff --check 7c8998a...HEAD
 
 ### Команды и материалы
 
-```sh
-python3 "$AUDIT_DIR/web_probe.py" final
-python3 "$AUDIT_DIR/web_probe.py" final model-fault
-python3 "$AUDIT_DIR/mcp_live.py" final
-python3 "$AUDIT_DIR/proxy_fault.py" final
-"$AUDIT_DIR/compose-audit" final exec -T backend python - < "$AUDIT_DIR/telegram_fault.py"
-python3 "$AUDIT_DIR/artifact_probe.py"
-python3 -m pytest --noconftest -q tests/test_postgres_logging.py
-(cd backend && python3 -m pytest ../tests -q)
-git diff --check 7c8998a...HEAD
-```
+[Инструкция живого аудита](LOGGING_LIVE_RUNBOOK.md) содержит переносимые
+команды Compose, Web, FastMCP, Telegram и сбора диагностических событий.
 
 Регрессия PostgreSQL запускалась с `MAI_LOG_AUDIT_COMPOSE`, указывающей
 на команду итогового проекта. Она прошла отдельно. Обычный набор pytest
@@ -176,3 +167,16 @@ HTTP-запросы. Повторный текст отличался, поэт�
 четыре обновления. В nginx для этой серии записей нет. В Hermes
 не появилось новое событие `errors.log` при фото, а отказ в документе
 обработан в Backend. Отсутствие событий в этих источниках не засчитывалось.
+
+### Проверка переносимых скриптов
+
+Скрипты Web и Client(mcp) запущены на реальном итоговом Backend с тестовой
+моделью и PostgreSQL. MCP вернул три ожидаемых результата и записал три
+диагностических события, включая multiple_statements и database_error.
+SQL-метка в результатах и диагностике отсутствовала.
+
+В повторной Web-пробе получены ожидаемые статусы 200 и два 422.
+В обычном ответе с HTTP 200 модель повторила контрольную метку вместо
+запрошенной короткой фразы. Скрипт зарегистрировал совпадение в ответе
+того же чата и отметил проверку содержания ответа как неуспешную.
+В журналах этого окна и ответах 422 совпадений не обнаружено.
