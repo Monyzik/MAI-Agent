@@ -24,18 +24,34 @@ plugins override bundled plugins on name collision"). The shared hermes-agent
 installation is untouched.
 """
 
+import os
 from typing import Any
 from urllib.parse import urlparse
 
-import os
-
+from agent.transports.chat_completions import ChatCompletionsTransport
 from providers import register_provider
 from providers.base import ProviderProfile
 from utils import base_url_host_matches
 
+from app.chat_links import public_chat_links
+
 # The MAI API relay host — the only endpoint where the disabled-reasoning wire
 # shape is changed by this override.
 MAI_HOST = "api-ai.mai.ru"
+
+
+# Hermes 0.19.0 persists messages before its transform_llm_output hook.
+# Normalize the visible assistant text before it enters the conversation.
+def _install_mai_response_link_filter() -> None:
+    normalize_response = ChatCompletionsTransport.normalize_response
+
+    def normalize(self, response, **kwargs):
+        result = normalize_response(self, response, **kwargs)
+        if isinstance(result.content, str):
+            result.content = public_chat_links(result.content)
+        return result
+
+    ChatCompletionsTransport.normalize_response = normalize
 
 
 # ── MAI relay auth-header fix (2026-11-21) ──────────────────────────────────
@@ -337,4 +353,5 @@ custom = CustomProfile(
     default_max_tokens=65536,
 )
 
+_install_mai_response_link_filter()
 register_provider(custom)

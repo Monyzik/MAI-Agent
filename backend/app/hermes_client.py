@@ -17,6 +17,7 @@ import shlex
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from secrets import token_urlsafe
 from time import monotonic
 from typing import Any
 
@@ -24,15 +25,25 @@ from acp import PROTOCOL_VERSION, Client, RequestError, connect_to_agent
 from acp.schema import (
     AgentMessageChunk,
     ClientCapabilities,
-    Implementation,
+    HttpHeader,
     HttpMcpServer,
-    RequestPermissionResponse,
     ImageContentBlock,
+    Implementation,
+    RequestPermissionResponse,
     TextContentBlock,
     UserMessageChunk,
 )
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import get_settings
+from app.ege_confirmation import (
+    CANCEL_COMMAND,
+    CONFIRM_COMMAND,
+    MCP_TURN_HEADER,
+    EgeProposal,
+    track_searches,
+)
+from app.mcp_tools import store_confirmed_ege_results
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +122,8 @@ class HermesProcess:
     #: Transcript for UI history: seeded from the session/load replay and
     #: appended to after each prompt turn.
     history: list[dict[str, str]] = field(default_factory=list)
+    mcp_token: str = field(default_factory=lambda: token_urlsafe(32))
+    proposal: EgeProposal | None = None
 
 
 @dataclass
@@ -165,6 +178,11 @@ class HermesClientManager:
         if not cwd.is_dir():
             raise HermesUnavailableError(f"Hermes working directory does not exist: {cwd}")
 
+        env = os.environ.copy()
+        python_paths = [str(Path(__file__).resolve().parents[1])]
+        if env.get("PYTHONPATH"):
+            python_paths.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(python_paths)
         try:
             process = await asyncio.create_subprocess_exec(
                 *command,
@@ -174,7 +192,7 @@ class HermesClientManager:
                 stderr=asyncio.subprocess.DEVNULL,
                 # ACP JSON lines can include long tool results and image data.
                 limit=50 * 1024 * 1024,
-                env=os.environ.copy(),
+                env=env,
             )
         except OSError as exc:
             raise HermesUnavailableError("Unable to start Hermes ACP") from exc
@@ -196,12 +214,11 @@ class HermesClientManager:
                 ),
                 timeout=timeout,
             )
-            # The MCP server is exposed without any user context header:
-            # MCP/SQL data sources are not bound to profiles.
+            mcp_token = token_urlsafe(32)
             mcp_server = HttpMcpServer(
                 name="mai-agent",
                 url=settings.mcp_public_url,
-                headers=[],
+                headers=[HttpHeader(name=MCP_TURN_HEADER, value=mcp_token)],
                 type="http",
             )
             if hermes_session_id is None:
@@ -233,7 +250,7 @@ class HermesClientManager:
                     raise HermesSessionLoadError("Hermes no longer has the stored session")
                 history = list(callbacks.replay)
             return HermesProcess(
-                process, connection, callbacks, hermes_session_id, history=history
+                process, connection, callbacks, hermes_session_id, history=history, mcp_token=mcp_token
             )
         except (HermesUnavailableError, asyncio.CancelledError):
             await self._stop_process(process, connection)
@@ -292,9 +309,18 @@ class HermesClientManager:
         hermes_session_id: str,
         text: str,
         content_blocks: dict[str, str] | None = None,
+        *,
+        confirmation_actor: str | None = "",
     ) -> tuple[str, str]:
         async with self._session(session_id):
+            command, _, code = text.strip().partition(" ")
+            if content_blocks is None and command in {CONFIRM_COMMAND, CANCEL_COMMAND}:
+                answer = await self._confirm_ege(
+                    session_id, hermes_session_id, confirmation_actor, command, code.strip()
+                )
+                return answer, hermes_session_id
             entry = await self._open(session_id, hermes_session_id)
+            entry.proposal = None
             entry.callbacks.messages.clear()
             prompt_blocks: list[Any] = [TextContentBlock(type="text", text=text)]
             if content_blocks is not None:
@@ -306,10 +332,11 @@ class HermesClientManager:
                     )
                 )
             try:
-                response = await asyncio.wait_for(
-                    entry.connection.prompt(session_id=entry.session_id, prompt=prompt_blocks),
-                    timeout=get_settings().acp_prompt_timeout_seconds,
-                )
+                with track_searches(entry.mcp_token) as turn:
+                    response = await asyncio.wait_for(
+                        entry.connection.prompt(session_id=entry.session_id, prompt=prompt_blocks),
+                        timeout=get_settings().acp_prompt_timeout_seconds,
+                    )
             except asyncio.CancelledError:
                 await self._close_unlocked(session_id)
                 raise
@@ -327,12 +354,51 @@ class HermesClientManager:
             if response.stop_reason not in ("end_turn", "max_tokens"):
                 logger.warning("Hermes ACP prompt stop_reason=%s", response.stop_reason)
             answer = "".join(entry.callbacks.messages).strip()
+            if (
+                answer and response.stop_reason == "end_turn" and confirmation_actor is not None
+                and turn.snapshot is not None and turn.snapshot.scores
+            ):
+                entry.proposal = EgeProposal.create(turn.snapshot, confirmation_actor)
+                scores = ", ".join(
+                    f"{subject} ({year}) — {score}" for subject, year, score in turn.snapshot.scores
+                )
+                answer += (
+                    f"\n\nРезультаты для переноса: {scores}. "
+                    f"Для подтверждения в течение 5 минут отправьте "
+                    f"{CONFIRM_COMMAND} {entry.proposal.code}. Для отказа отправьте {CANCEL_COMMAND}."
+                )
             if answer:
                 entry.history.append({"role": "user", "content": text})
-                entry.history.append({"role": "assistant", "content": answer})
+                entry.history.append({"role": "assistant", "content": "".join(entry.callbacks.messages).strip()})
             # An empty turn can still have invoked tools. Let the caller show
             # the failure instead of automatically repeating the action.
             return answer, entry.session_id
+
+    async def _confirm_ege(
+        self, session_id: str, hermes_session_id: str, actor: str | None, command: str, code: str
+    ) -> str:
+        entry = self._processes.get(session_id)
+        if entry is None or entry.session_id != hermes_session_id or entry.process.returncode is not None:
+            return "Нет действующего результата для переноса. Выполните поиск ЕГЭ заново."
+        proposal = entry.proposal
+        if proposal is None or proposal.actor != actor:
+            return "Нет действующего результата для переноса. Выполните поиск ЕГЭ заново."
+        if command == CANCEL_COMMAND:
+            entry.proposal = None
+            return "Перенос результатов отменён."
+        if proposal.expires_at <= monotonic():
+            entry.proposal = None
+            return "Срок подтверждения истёк. Выполните поиск ЕГЭ заново."
+        if code != proposal.code:
+            return "Код подтверждения не совпадает. Проверьте команду в ответе на поиск."
+        entry.proposal = None
+        try:
+            stored = await asyncio.to_thread(store_confirmed_ege_results, proposal.snapshot)
+        except SQLAlchemyError:
+            return "Перенос недоступен. Выполните поиск ЕГЭ заново."
+        if not stored:
+            return "Результаты изменились или не удалось однозначно связать запись. Выполните поиск заново."
+        return "Подтверждённые результаты перенесены."
 
     async def history(self, session_id: str, hermes_session_id: str | None) -> list[dict[str, str]]:
         """Return the session transcript as captured from Hermes.

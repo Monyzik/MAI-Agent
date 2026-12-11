@@ -4,12 +4,9 @@ from datetime import date
 from pathlib import Path
 
 import pytest
-
-from sqlalchemy import select
-
 from app.db import SessionLocal
-from app.models import SyntheticEgeCandidate, SyntheticEgeResult
 from app.mcp_tools import search_synthetic_candidates
+from app.models import SyntheticEgeCandidate
 from app.synthetic_ege_registry import (
     SyntheticCandidateInput,
     SyntheticEgeInput,
@@ -17,6 +14,7 @@ from app.synthetic_ege_registry import (
     load_fixture,
     load_results,
 )
+from sqlalchemy import select
 
 FIXTURE = Path(__file__).parents[1] / "backend" / "fixtures" / "synthetic_ege_registry.json"
 
@@ -77,11 +75,10 @@ def test_search_by_name_and_dob():
         result = search_synthetic_candidates(
             db, first.full_name, first.date_of_birth
         )
-    assert result["match_count"] == 1
-    assert result["ambiguous"] is False
-    match = result["matches"][0]
-    assert match["candidate_id"] == first.candidate_id
-    assert all(row["score"] >= 0 for row in match["results"])
+    assert set(result) == {"results"}
+    assert result["results"]
+    assert all(set(row) == {"subject", "year", "score"} for row in result["results"])
+    assert all(row["score"] >= 0 for row in result["results"])
 
 
 def test_search_normalizes_case_and_whitespace():
@@ -90,7 +87,7 @@ def test_search_normalizes_case_and_whitespace():
         first = db.scalars(select(SyntheticEgeCandidate)).first()
         mangled = "  ".join(first.full_name.upper().split())
         result = search_synthetic_candidates(db, mangled, first.date_of_birth)
-    assert result["match_count"] == 1
+    assert result["results"]
 
 
 def test_search_accepts_surname_first_order():
@@ -104,7 +101,7 @@ def test_search_accepts_surname_first_order():
         parts = three_part.full_name.split()
         surname_first = " ".join((*parts[1:], parts[0]))
         result = search_synthetic_candidates(db, surname_first, three_part.date_of_birth)
-    assert result["match_count"] == 1
+    assert result["results"]
 
 
 def test_search_no_match():
@@ -113,7 +110,7 @@ def test_search_no_match():
         result = search_synthetic_candidates(
             db, "Неизвестный Неизвестов Неизвестич", date(1990, 5, 5)
         )
-    assert result == {"match_count": 0, "ambiguous": False, "matches": []}
+    assert result == {"match_count": 0, "ambiguous": False}
 
 
 def test_mcp_tool_returns_jsonable_result():
@@ -124,5 +121,5 @@ def test_mcp_tool_returns_jsonable_result():
 
     result = search_synthetic_ege_results.fn(first.full_name, first.date_of_birth)
     assert isinstance(result, dict)
-    assert result["match_count"] == 1
+    assert result["results"]
     json.dumps(result, ensure_ascii=False)  # fully serialisable
