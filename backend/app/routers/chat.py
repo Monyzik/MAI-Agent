@@ -8,12 +8,12 @@ back through the ACP ``session/load`` replay.
 
 import base64
 import binascii
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from uuid import UUID
 
 from app.config import get_settings
 from app.db import get_db
@@ -80,7 +80,9 @@ async def create_session(
     except HermesUnavailableError as exc:
         db.delete(session)
         db.commit()
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=503, detail="Агент временно недоступен. Попробуйте позже."
+        ) from exc
     db.commit()
     return _session_dict(session)
 
@@ -91,16 +93,16 @@ def get_session(session_id: UUID, db: Session = Depends(get_db)) -> dict[str, ob
 
 
 @router.get("/sessions/{session_id}/messages")
-async def list_messages(
-    session_id: UUID, db: Session = Depends(get_db)
-) -> list[dict[str, object]]:
+async def list_messages(session_id: UUID, db: Session = Depends(get_db)) -> list[dict[str, object]]:
     session = _session_or_404(db, session_id)
     if not session.hermes_session_id:
         return []
     try:
         return await hermes_manager.history(str(session.id), session.hermes_session_id)
     except HermesUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=503, detail="Агент временно недоступен. Попробуйте позже."
+        ) from exc
 
 
 @router.post("/sessions/{session_id}/messages")
@@ -135,14 +137,16 @@ async def send_message(
             content_blocks=content_blocks,
         )
     except HermesUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=503, detail="Агент временно недоступен. Попробуйте позже."
+        ) from exc
     if used_hermes_session_id and used_hermes_session_id != session.hermes_session_id:
         # Stale session after a restart: the manager fell back to a fresh
         # Hermes session — persist it for the next message.
         session.hermes_session_id = used_hermes_session_id
     db.commit()
     if not response:
-        raise HTTPException(status_code=502, detail="Hermes returned an empty response")
+        raise HTTPException(status_code=502, detail="Агент не ответил. Повторите запрос позже.")
     return {"role": "assistant", "content": response}
 
 
