@@ -12,7 +12,7 @@ RUN pip install --no-cache-dir "setuptools>=75" wheel
 RUN pip install --no-cache-dir --no-build-isolation ".[hermes]" && pip check
 
 RUN useradd --uid 10001 --create-home hermes \
-    && install -d -o hermes -g hermes /home/hermes/.hermes /run/mai-acp /run/mai-egress /workspace
+    && install -d -o hermes -g hermes /home/hermes/.hermes /run/mai-acp /run/mai-egress /run/mai-mcp /workspace
 
 FROM runtime AS hermes
 # Keep the shipped profile independent of the writable Hermes state volume.

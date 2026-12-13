@@ -52,9 +52,9 @@ async def serve_acp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) 
                 await process.wait()
 
 
-async def forward_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+async def forward_connection(reader, writer, open_peer) -> None:
     try:
-        peer_reader, peer_writer = await asyncio.open_unix_connection(GATEWAY_SOCKET)
+        peer_reader, peer_writer = await open_peer()
         try:
             await bridge(reader, writer, peer_reader, peer_writer)
         finally:
@@ -63,6 +63,14 @@ async def forward_http(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
         pass
     finally:
         writer.close()
+
+
+async def forward_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    await forward_connection(reader, writer, lambda: asyncio.open_unix_connection(GATEWAY_SOCKET))
+
+
+async def forward_backend_mcp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    await forward_connection(reader, writer, lambda: asyncio.open_connection("127.0.0.1", 8000))
 
 
 async def main() -> None:

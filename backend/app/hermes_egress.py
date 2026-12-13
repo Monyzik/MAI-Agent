@@ -9,7 +9,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 MODEL_ORIGIN = "https://api-ai.mai.ru"
-MCP_URL = "http://backend:8000/mcp"
+MCP_URL = "http://127.0.0.1:8000/mcp"
+MCP_SOCKET = "/run/mai-mcp/backend.sock"
 MCP_HEADERS = ("accept", "content-type", "mcp-protocol-version", "mcp-session-id", "last-event-id")
 RESPONSE_HEADERS = ("content-type", "content-encoding", "mcp-session-id", "retry-after")
 MAX_MODEL_REQUEST_BYTES = 48 * 1024 * 1024
@@ -27,8 +28,14 @@ def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
             verify=verify,
             timeout=httpx.Timeout(620, connect=10),
             transport=transport,
-        ) as client:
-            app.state.client = client
+        ) as model_client, httpx.AsyncClient(
+            follow_redirects=False,
+            trust_env=False,
+            timeout=httpx.Timeout(620, connect=10),
+            transport=transport or httpx.AsyncHTTPTransport(uds=MCP_SOCKET, trust_env=False),
+        ) as mcp_client:
+            app.state.model_client = model_client
+            app.state.mcp_client = mcp_client
             yield
 
     app = FastAPI(
@@ -37,13 +44,13 @@ def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
 
     async def relay(
         request: Request,
+        client: httpx.AsyncClient,
         url: str,
         headers: dict[str, str],
         content=None,
     ) -> StreamingResponse:
         if request.scope["query_string"]:
             raise HTTPException(400, "Query strings are unsupported")
-        client = app.state.client
         outgoing = client.build_request(request.method, url, headers=headers, content=content)
         try:
             upstream = await client.send(outgoing, stream=True)
@@ -83,14 +90,15 @@ def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
                 body.extend(chunk)
                 if len(body) > MAX_MODEL_REQUEST_BYTES:
                     raise HTTPException(413, "Model request is too large")
-            return await relay(request, f"{MODEL_ORIGIN}/v1/chat/completions", headers, bytes(body))
-        return await relay(request, f"{MODEL_ORIGIN}/v1/models", headers)
+            return await relay(request, app.state.model_client,
+                               f"{MODEL_ORIGIN}/v1/chat/completions", headers, bytes(body))
+        return await relay(request, app.state.model_client, f"{MODEL_ORIGIN}/v1/models", headers)
 
     @app.api_route("/mcp", methods=["GET", "POST", "DELETE"])
     async def mcp(request: Request):
         headers = {name: request.headers[name] for name in MCP_HEADERS if name in request.headers}
         body = request.stream() if request.method == "POST" else None
-        return await relay(request, MCP_URL, headers, body)
+        return await relay(request, app.state.mcp_client, MCP_URL, headers, body)
 
     return app
 

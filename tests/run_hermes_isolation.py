@@ -89,7 +89,9 @@ def main() -> None:
               "--port", "443", "--ssl-certfile", "/mock/cert.pem",
               "--ssl-keyfile", "/mock/key.pem", "--no-access-log"]
     networks:
-      default:
+      web:
+        aliases: {json.dumps(UPSTREAM_NAMES)}
+      egress:
         aliases: {json.dumps(UPSTREAM_NAMES)}
     volumes:
       - {bind(directory / 'mock.pem', '/mock/cert.pem')}

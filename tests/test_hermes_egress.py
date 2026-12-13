@@ -45,7 +45,7 @@ def test_model_key_is_added_only_to_the_fixed_https_model_route(monkeypatch):
     assert [item[1] for item in seen] == [
         "https://api-ai.mai.ru/v1/chat/completions",
         "https://api-ai.mai.ru/v1/models",
-        "http://backend:8000/mcp",
+        "http://127.0.0.1:8000/mcp",
     ]
     assert all(item[2]["x-api-key"] == "synthetic-model-key" for item in seen[:2])
     assert all("authorization" not in item[2] for item in seen)

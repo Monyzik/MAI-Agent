@@ -1,7 +1,7 @@
 services:
   postgres:
     image: pgvector/pgvector:pg16
-    networks: [database]
+    networks: [data]
     environment:
       # The service (operational) database only. The agent's own database
       # (mai_agent) and the synthetic ФИС ГИА database (mai_fis_gia) are
@@ -12,7 +12,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -31,20 +31,21 @@ services:
       HERMES_MAX_PROCESSES: ${HERMES_MAX_PROCESSES:-8}
       HERMES_IDLE_TIMEOUT_SECONDS: ${HERMES_IDLE_TIMEOUT_SECONDS:-900}
       MCP_PUBLIC_URL: http://127.0.0.1:8080/mcp
+      MCP_LOOPBACK_ONLY: "true"
+      MCP_BRIDGE_SOCKET: /run/mai-mcp/backend.sock
       MAI_PUBLIC_CA_BUNDLE: /app/certs/mai-api-ca-chain.pem
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_POLLING_TIMEOUT_SECONDS: ${TELEGRAM_POLLING_TIMEOUT_SECONDS:-10}
-    command: ["sh", "-c", "python -m app.init_databases && alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+    command: ["sh", "-c", "python -m app.init_databases && alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=3).close()"]
       interval: 5s
       timeout: 4s
       retries: 12
-    ports:
-      - "8000:8000"
-    networks: [default, database]
+    networks: [web, data]
     volumes:
       - acp_socket:/run/mai-acp:ro
+      - mcp_socket:/run/mai-mcp
       - ./certs:/app/certs:ro
     depends_on:
       postgres:
@@ -102,8 +103,10 @@ services:
       LLM_API_KEY: ${LLM_API_KEY:-${QWEN_API_KEY:-}}
       AI_API_CA_BUNDLE: ${AI_API_CA_BUNDLE:-/app/certs/mai-api-ca-chain.pem}
       PYTHONDONTWRITEBYTECODE: "1"
+    networks: [egress]
     volumes:
       - egress_socket:/run/mai-egress
+      - mcp_socket:/run/mai-mcp:ro
       - ./certs:/app/certs:ro
     healthcheck:
       test: ["CMD", "test", "-S", "/run/mai-egress/gateway.sock"]
@@ -115,7 +118,8 @@ services:
     build:
       context: ./frontend
     ports:
-      - "5173:80"
+      - "127.0.0.1:${MAI_WEB_PORT:-5173}:80"
+    networks: [web]
     depends_on:
       backend:
         condition: service_healthy
@@ -125,9 +129,12 @@ volumes:
   hermes_state:
   acp_socket:
   egress_socket:
+  mcp_socket:
 
 networks:
-  database:
+  web:
+  egress:
+  data:
     internal: true
     driver_opts:
       com.docker.network.bridge.gateway_mode_ipv4: isolated
