@@ -7,15 +7,38 @@ Telegram-бот и тестовая модель. Используйте одн�
 
 ## Изолированные снимки
 
-Запустите из итогового checkout в Bash. При необходимости смените
-loopback-порты до запуска. Для итогового прогона создайте новый каталог
-и новое имя проекта этой же командой.
+Запустите из итогового checkout в отдельном сеансе Bash. При необходимости
+смените loopback-порты до запуска. Каждый прогон создаёт временные проекты
+со своими именами. Обработчик завершения удаляет только эти проекты, их
+временные тома, сети, локальные образы и каталог с `audit.env`.
+Сохраняйте итоговые сводки за пределами этого каталога.
 
 ~~~bash
+set -eu
 umask 077
 repo=$(git rev-parse --show-toplevel)
-audit=$(mktemp -d)
+audit=$(mktemp -d "${TMPDIR:-/tmp}/mai-log-audit.XXXXXXXX")
 run_id=$(basename "$audit" | tr '[:upper:].' '[:lower:]-')
+cleanup_audit() {
+  local status=$? failed=0 mode
+  trap - EXIT INT TERM
+  for mode in baseline protected; do
+    if [[ -f "$audit/audit.env" && -f "$audit/$mode/docker-compose.yml" && -f "$audit/$mode/audit.compose.yml" ]]; then
+      env -i "PATH=$PATH" "HOME=$HOME" docker compose --env-file "$audit/audit.env" \
+        -p "$run_id-$mode" -f "$audit/$mode/docker-compose.yml" -f "$audit/$mode/audit.compose.yml" \
+        down --volumes --rmi local --remove-orphans >/dev/null 2>&1 || failed=1
+    fi
+  done
+  rm -rf -- "$audit" || failed=1
+  if (( failed )); then
+    printf 'Audit cleanup failed for %s\n' "$run_id" >&2
+    if (( status == 0 )); then status=1; fi
+  fi
+  exit "$status"
+}
+trap cleanup_audit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 baseline_ref=e1c425e0e0d0014153de9c8bc419c2426bc049ec
 protected_ref=$(git rev-parse "${AUDIT_PROTECTED_REF:-HEAD}")
 mkdir "$audit/baseline" "$audit/protected"
@@ -69,18 +92,28 @@ import sys
 port, *command = sys.argv[1:]
 cfg = json.loads(subprocess.check_output([*command, "config", "--format", "json"]))
 services = cfg["services"]
-assert set(services) == {"backend", "frontend", "postgres"}
-assert not services["postgres"].get("ports") and not services["backend"].get("ports")
+assert set(services) in (
+    {"backend", "frontend", "postgres"},
+    {"backend", "frontend", "postgres", "hermes", "hermes-egress"},
+)
+assert all(not definition.get("ports") for name, definition in services.items() if name != "frontend")
 published, = services["frontend"]["ports"]
 assert published["host_ip"] == "127.0.0.1" and int(published["published"]) == int(port)
 for kind in ("volumes", "networks"):
     for item in cfg[kind].values():
         assert not item.get("external") and item["name"].startswith(cfg["name"] + "_")
 env = services["backend"]["environment"]
-assert env["ACP_TRANSPORT"] == "stdio"
-assert env["MCP_PUBLIC_URL"] == "http://backend:8000/mcp"
+if "hermes" in services:
+    assert services["hermes"]["network_mode"] == "none"
+    assert env["ACP_SOCKET"] == "/run/mai-acp/agent.sock"
+    assert env["MCP_PUBLIC_URL"] == "http://127.0.0.1:8080/mcp"
+    model = services["hermes-egress"]["environment"]
+else:
+    assert env["ACP_TRANSPORT"] == "stdio"
+    assert env["MCP_PUBLIC_URL"] == "http://backend:8000/mcp"
+    model = env
 token = env["TELEGRAM_BOT_TOKEN"]
-assert token and env["LLM_API_KEY"]
+assert token and model["LLM_API_KEY"]
 containers = subprocess.check_output(["docker", "ps", "-q"], text=True).split()
 if containers:
     running = json.loads(subprocess.check_output(["docker", "inspect", *containers]))
@@ -131,8 +164,10 @@ python3 "$repo/scripts/collect_live_logging.py" --since "$start" -- "${baseline[
 "${baseline[@]}" stop
 preflight 18372 "${protected[@]}"
 "${protected[@]}" up -d --build --wait > "$audit/protected-start.log" 2>&1
-# Для каждого элемента защищённой серии задайте новый start.
-python3 "$repo/scripts/collect_live_logging.py" --since "$start" -- "${protected[@]}"
+# Перед текстом задайте новый start. Для фото укажите telegram_photo,
+# для документа — telegram_document_rejected.
+python3 "$repo/scripts/collect_live_logging.py" --protected --since "$start" \
+  --require-event backend:telegram_text --require-event backend:telegram_reply -- "${protected[@]}"
 ~~~
 
 ## Сбой Telegram API внутри обработки сообщения
@@ -166,34 +201,52 @@ start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 документа. Снимите сводку и верните штатный запуск.
 
 ~~~bash
-python3 "$repo/scripts/collect_live_logging.py" --since "$start" -- "${tg_fault[@]}"
+python3 "$repo/scripts/collect_live_logging.py" --protected --since "$start" \
+  --require-event backend:telegram_download_failed_400 \
+  --require-event backend:telegram_document_rejected -- "${tg_fault[@]}"
 "${protected[@]}" up -d --wait --no-deps --no-build backend > "$audit/telegram-fault-reset.log" 2>&1
 ~~~
 
 ## Web, ACP, MCP и PostgreSQL
 
 Повторите команды на обеих сборках с соответствующим массивом и портом.
-В Web-пробу входят штатный запрос, неверный ввод и отказ в типе
-изображения. MCP-проба вызывает Client(mcp) в реальном Backend с
-PostgreSQL. Положительная проверка готовности БД запускается на
-защищённой сборке с тестовыми зависимостями Backend.
+Для исходной сборки опустите `--protected` и `--require-event`, чтобы
+собрать наблюдения. В защищённом режиме скрипты завершаются с ошибкой при
+несовпадении ожидаемого статуса, отсутствии обязательного события или
+совпадении закрытого значения. Сводка журналов проверяет идентификаторы
+Web, Telegram и Hermes из служебной БД этого изолированного прогона.
+MCP-проба вызывает Client(mcp) в реальном Backend с PostgreSQL. Отдельная
+проверка готовности БД требует тестовые зависимости Backend.
 
 ~~~bash
-python3 "$repo/scripts/live_web_logging.py" --url http://127.0.0.1:18372 -- "${protected[@]}"
+python3 "$repo/scripts/live_web_logging.py" --protected --url http://127.0.0.1:18372 -- "${protected[@]}"
 start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-"${protected[@]}" exec -T backend python - < "$repo/scripts/live_mcp_logging.py"
-python3 "$repo/scripts/collect_live_logging.py" --since "$start" -- "${protected[@]}"
+"${protected[@]}" exec -T backend python - --protected < "$repo/scripts/live_mcp_logging.py"
+python3 "$repo/scripts/collect_live_logging.py" --protected --since "$start" -- "${protected[@]}"
 MAI_LOG_AUDIT_COMPOSE=$(printf '%q ' "${protected[@]}") python3 -m pytest --noconftest -q "$repo/tests/test_postgres_logging.py"
 ~~~
 
-В отдельном окне выключите polling и направьте модель на закрытый
-локальный порт. Запишите фактический HTTP-код даже при несовпадении с
-ожидаемым 503. Затем остановите только Backend этого проекта для пробы
-ошибки upstream. Статус nginx может быть 502 или 504 в зависимости от
-поведения сети. Error-событие защищённого маршрута может отсутствовать.
+Выключите polling в тестовом проекте. Отключите ключ шлюза модели в
+защищённом проекте с изолированной Hermes, чтобы шлюз отдал HTTP 503
+локально. На историческом стенде без шлюза модель направляется на
+закрытый loopback-порт. Затем остановите Backend тестового проекта и
+проверьте ответ nginx 502 или 504 и наличие записи access-журнала.
 
 ~~~bash
-cat > "$audit/protected/model-fault.compose.yml" <<'YAML'
+if "${protected[@]}" config --services | grep -qx hermes-egress; then
+  cat > "$audit/protected/model-fault.compose.yml" <<'YAML'
+services:
+  backend:
+    environment:
+      TELEGRAM_BOT_TOKEN: ""
+      ACP_PROMPT_TIMEOUT_SECONDS: "60"
+  hermes-egress:
+    environment:
+      LLM_API_KEY: ""
+YAML
+  fault_services=(backend hermes-egress)
+else
+  cat > "$audit/protected/model-fault.compose.yml" <<'YAML'
 services:
   backend:
     environment:
@@ -202,13 +255,16 @@ services:
       LLM_BASE_URL: http://127.0.0.1:9/v1
       ACP_PROMPT_TIMEOUT_SECONDS: "60"
 YAML
+  fault_services=(backend)
+fi
 model_fault=("${protected[@]}" -f "$audit/protected/model-fault.compose.yml")
-"${model_fault[@]}" up -d --wait --no-deps --no-build backend > "$audit/model-fault-start.log" 2>&1
+"${model_fault[@]}" up -d --wait --no-deps --no-build "${fault_services[@]}" > "$audit/model-fault-start.log" 2>&1
 start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-python3 "$repo/scripts/live_web_logging.py" --failure model --url http://127.0.0.1:18372 -- "${model_fault[@]}"
-python3 "$repo/scripts/collect_live_logging.py" --since "$start" -- "${model_fault[@]}"
+python3 "$repo/scripts/live_web_logging.py" --protected --failure model --url http://127.0.0.1:18372 -- "${model_fault[@]}"
+python3 "$repo/scripts/collect_live_logging.py" --protected --since "$start" \
+  --require-event backend:acp_prompt -- "${model_fault[@]}"
 "${model_fault[@]}" stop backend
-python3 "$repo/scripts/live_web_logging.py" --failure proxy --url http://127.0.0.1:18372 -- "${model_fault[@]}"
+python3 "$repo/scripts/live_web_logging.py" --protected --failure proxy --url http://127.0.0.1:18372 -- "${model_fault[@]}"
 ~~~
 
 При итоговом приёмочном прогоне фиксируйте ревизии, команды, статусы,
@@ -219,9 +275,7 @@ python3 "$repo/scripts/live_web_logging.py" --failure proxy --url http://127.0.0
 и audit.env. Проверьте перечень публикуемых файлов командами
 git diff --name-status origin/main...HEAD и git diff --check
 origin/main...HEAD, а также сверкой с тестовыми значениями в закрытом
-окружении. После сохранения сводок остановите проекты.
-
-~~~bash
-"${baseline[@]}" stop
-"${protected[@]}" stop
-~~~
+окружении. После сохранения сводок завершите выделенный сеанс Bash
+командой `exit`. Обработчик завершения запускает очистку и при любом
+ненулевом коде команды, и по Ctrl+C. После очистки проверьте, что проекты
+этого запуска исчезли из `docker compose ls -a`.

@@ -7,7 +7,15 @@ import json
 import uuid
 from urllib.parse import urlsplit
 
-from collect_live_logging import MARKERS, config_secrets, log_out, run, summarize
+from collect_live_logging import (
+    MARKERS,
+    compose_services,
+    config_secrets,
+    log_out,
+    run,
+    session_markers,
+    summarize,
+)
 
 
 def utc_now():
@@ -18,6 +26,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", required=True, help="Loopback URL of the audit frontend")
     parser.add_argument("--failure", choices=("model", "proxy"))
+    parser.add_argument("--protected", action="store_true", help="Fail unless protected expectations pass")
     parser.add_argument("compose", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     compose = args.compose[1:] if args.compose[:1] == ["--"] else args.compose
@@ -35,7 +44,7 @@ def main():
         finally:
             connection.close()
 
-    markers = {**MARKERS, **config_secrets(compose)}
+    markers = {**MARKERS, **config_secrets(compose_services(compose))}
     if args.failure == "proxy":
         session = str(uuid.uuid4())
     else:
@@ -47,33 +56,57 @@ def main():
         if metadata.get("hermes_session_id"):
             markers["hermes_session"] = metadata["hermes_session_id"]
     markers["web_session"] = session
-    markers["query"] = "MAI_LIVE_QUERY_FIELD"
     path = "/chat/sessions/" + session + "/messages?q=" + markers["query"]
     prompt = {"content": "Ответь ровно OK. Синтетическая метка: " + MARKERS["web_field"]}
     cases = {
         None: [
-            ("web_success", "POST", 200, prompt),
-            ("web_invalid", "POST", 422, {"content": {"field": MARKERS["web_field"]}}),
-            ("web_refused", "POST", 422,
+            ("web_success", "POST", (200,), prompt),
+            ("web_invalid", "POST", (422,), {"content": {"field": MARKERS["web_field"]}}),
+            ("web_refused", "POST", (422,),
              {"content": MARKERS["web_field"], "image": {"data": "YQ==", "mime_type": "application/octet-stream"}}),
         ],
-        "model": [("model_unavailable", "POST", 503, prompt)],
-        "proxy": [("upstream_unavailable", "GET", 502, None)],
+        "model": [("model_unavailable", "POST", (503,), prompt)],
+        "proxy": [("upstream_unavailable", "GET", (502, 504), None)],
     }
+    failures = []
     for case, method, expected, payload in cases[args.failure]:
         since = utc_now()
         status, body = request(method, path, payload)
-        record = summarize("web_reply", body, True, markers)
-        record.update(case=case, status=status, expected_status=status == expected)
-        if case == "web_success" and status == 200:
-            record["expected_content"] = json.loads(body).get("content", "").strip() == "OK"
-        print(json.dumps(record))
+        case_markers = markers.copy()
+        identifiers = session_markers(compose) if args.failure != "proxy" else {}
+        if identifiers is not None:
+            for category, values in identifiers.items():
+                original = markers.get(category)
+                case_markers[category] = values | {original} if original else values
+        reply = summarize("web_reply", body, True, case_markers)
+        reply.update(case=case, status=status, expected_status=status in expected)
+        if case == "web_success":
+            reply["expected_content"] = status == 200 and json.loads(body).get("content", "").strip() == "OK"
+        print(json.dumps(reply))
+        logs = {}
         for service in ("backend", "frontend", "postgres"):
             result = run(compose, "logs", "--no-log-prefix", "--since", since, service)
-            record = summarize(service, log_out(result) if not result.returncode else "",
-                               result.returncode == 0, markers)
-            record.update(case=case)
-            print(json.dumps(record))
+            row = summarize(service, log_out(result) if not result.returncode else "",
+                            result.returncode == 0, case_markers)
+            row.update(case=case)
+            logs[service] = row
+            print(json.dumps(row))
+
+        expected_events = [("frontend", "proxy_request")]
+        if args.failure != "proxy":
+            expected_events.append(("backend", "web_request"))
+        if case in ("web_success", "model_unavailable"):
+            expected_events.append(("backend", "acp_prompt"))
+        if (
+            identifiers is None
+            or not reply["expected_status"]
+            or not reply.get("expected_content", True)
+            or any(row["disclosures"] for row in (reply, *logs.values()))
+            or any(event not in logs[service]["events"] for service, event in expected_events)
+        ):
+            failures.append(case)
+    if args.protected and failures:
+        raise SystemExit("Protected Web audit failed: " + ", ".join(failures))
 
 
 if __name__ == "__main__":

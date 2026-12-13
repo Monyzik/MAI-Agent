@@ -1,5 +1,6 @@
 """Run inside the isolated Backend to audit Client(mcp) with real PostgreSQL."""
 
+import argparse
 import asyncio
 import contextlib
 import io
@@ -37,6 +38,9 @@ async def probe(capture, rows):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--protected", action="store_true", help="Fail unless protected expectations pass")
+    args = parser.parse_args()
     capture = io.StringIO()
     rows = []
     logging.basicConfig(stream=capture, level=logging.INFO, force=True)
@@ -50,6 +54,20 @@ def main():
     if failed:
         raise SystemExit("Live FastMCP audit failed")
     print(json.dumps(rows))
+    reasons = {"sql_success": [], "sql_refused": ["multiple_statements"], "sql_database_error": ["database_error"]}
+    if args.protected and (
+        {row["case"] for row in rows} != reasons.keys()
+        or any(
+            not row["expected_result"]
+            or not row["client_response"]
+            or row["client_disclosure"]
+            or not row["log_event"]
+            or row["log_disclosure"]
+            or row["reason_codes"] != reasons[row["case"]]
+            for row in rows
+        )
+    ):
+        raise SystemExit("Protected FastMCP audit did not pass")
 
 
 if __name__ == "__main__":
