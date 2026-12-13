@@ -16,6 +16,7 @@ RUN pip install --no-cache-dir --no-build-isolation ".[hermes]" && pip check
 # env var (compose). Without this the in-container hermes-acp falls back to the
 # default openrouter provider and every model call fails.
 COPY hermes-profile /root/.hermes
+COPY app/chat_links.py /root/.hermes/plugins/model-providers/custom/chat_links.py
 
 COPY app ./app
 COPY alembic ./alembic

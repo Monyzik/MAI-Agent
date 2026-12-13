@@ -406,6 +406,10 @@ if __name__ == "__main__":
         directory = Path(tmp)
         profile = directory / "profile"
         shutil.copytree(ROOT / "backend" / "hermes-profile", profile)
+        shutil.copyfile(
+            ROOT / "backend" / "app" / "chat_links.py",
+            profile / "plugins" / "model-providers" / "custom" / "chat_links.py",
+        )
         if "--baseline-titles" in sys.argv[1:]:
             config = profile / "config.yaml"
             config.write_text(

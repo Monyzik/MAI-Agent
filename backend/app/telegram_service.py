@@ -203,11 +203,11 @@ class TelegramService:
         message = update.get("message") or {}
         chat = message.get("chat") or {}
         chat_id = str(chat.get("id", ""))
-        # A group chat shares a Hermes session, so confirmations also need the sender.
-        actor_options = {}
-        if chat.get("type", "private") != "private":
-            sender = (message.get("from") or {}).get("id") if not message.get("sender_chat") else None
-            actor_options["confirmation_actor"] = str(sender) if sender is not None else None
+        if not chat_id:
+            return
+        if chat.get("type") != "private":
+            await self._send(token, chat_id, "Откройте личный чат с ботом, чтобы обратиться к агенту.")
+            return
         text = str(message.get("text", "")).strip()
         photos = message.get("photo") or []
         if photos:
@@ -216,14 +216,14 @@ class TelegramService:
                 "Telegram update %s: PHOTO from chat=%s",
                 update.get("update_id"), chat_id,
             )
-            await self._handle_photo(token, chat_id, photos, caption, **actor_options)
+            await self._handle_photo(token, chat_id, photos, caption)
             return
-        if message.get("document") and chat_id:
+        if message.get("document"):
             await self._send(
                 token, chat_id, "Пока поддерживаются только текст и изображения."
             )
             return
-        if not chat_id or not text:
+        if not text:
             logger.info(
                 "Telegram update %s: ignored (chat=%s, no text/photo)",
                 update.get("update_id"), chat_id,
@@ -248,7 +248,7 @@ class TelegramService:
         if text.startswith("/new"):
             await self._new_chat(token, chat_id)
             return
-        await self._answer_user_message(token, chat_id, text, **actor_options)
+        await self._answer_user_message(token, chat_id, text)
 
     async def _start_chat(self, token: str, chat_id: str) -> None:
         db = SessionLocal()
@@ -301,7 +301,6 @@ class TelegramService:
 
     async def _handle_photo(
         self, token: str, chat_id: str, photos: list[dict[str, Any]], caption: str,
-        *, confirmation_actor: str | None = "",
     ) -> None:
         if not chat_id or not photos:
             return
@@ -330,7 +329,6 @@ class TelegramService:
         await self._answer_user_message(
             token, chat_id, caption or "Проанализируй прикрепленное изображение.",
             content_blocks=content_blocks,
-            confirmation_actor=confirmation_actor,
         )
 
     async def _answer_user_message(
@@ -339,8 +337,6 @@ class TelegramService:
         chat_id: str,
         text: str,
         content_blocks: dict[str, str] | None = None,
-        *,
-        confirmation_actor: str | None = "",
     ) -> None:
         t0 = datetime.now(UTC)
         logger.info(
@@ -363,7 +359,6 @@ class TelegramService:
                 hermes_session_id,
                 prompt_text,
                 content_blocks=content_blocks,
-                **({"confirmation_actor": confirmation_actor} if confirmation_actor != "" else {}),
             )
         except HermesUnavailableError as exc:
             logger.warning(

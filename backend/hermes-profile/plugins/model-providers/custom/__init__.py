@@ -25,6 +25,8 @@ installation is untouched.
 """
 
 import os
+from pathlib import Path
+from runpy import run_path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -33,7 +35,8 @@ from providers import register_provider
 from providers.base import ProviderProfile
 from utils import base_url_host_matches
 
-from app.chat_links import public_chat_links
+# The image ships the shared backend policy alongside this profile plugin.
+public_chat_links = run_path(str(Path(__file__).with_name("chat_links.py")))["public_chat_links"]
 
 # The MAI API relay host — the only endpoint where the disabled-reasoning wire
 # shape is changed by this override.
