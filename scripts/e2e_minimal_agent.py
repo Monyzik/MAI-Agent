@@ -192,20 +192,17 @@ def main() -> int:
     check("isolation: session B history has no session A content",
           "MAI_E2E_OK" not in contents_b, f"len={len(contents_b)}")
 
-    # 12. Telegram-side session mapping (source=telegram, external_id -> one session).
+    # 12. Public session creation is restricted to Web.
     status, tg = request("POST", "/chat/sessions", json_body={"source": "telegram", "external_id": "e2e-chat-1"})
-    check("telegram session created from chat id", status in (200, 201) and tg.get("id"), str(tg)[:200])
-    status, tg_again = request("POST", "/chat/sessions", json_body={"source": "telegram", "external_id": "e2e-chat-1"})
-    check("telegram chat id maps to the same session",
-          status in (200, 201) and tg_again.get("id") == tg.get("id"), str(tg_again)[:200])
+    check("public API rejects Telegram session creation", status == 422, str(tg)[:200])
 
     passed = sum(1 for r in RESULTS if r["ok"])
     print(f"\n{passed}/{len(RESULTS)} checks passed")
-    print(f"sessions created (web): {sid}, {sid_b}; telegram external id: e2e-chat-1 -> {tg.get('id')}")
+    print(f"sessions created (web): {sid}, {sid_b}")
     out = sys.argv[2] if len(sys.argv) > 2 else None
     if out:
         with open(out, "w", encoding="utf-8") as fh:
-            json.dump({"base": BASE, "results": RESULTS, "sessions": {"web_a": sid, "web_b": sid_b, "telegram": tg.get("id")}}, fh, ensure_ascii=False, indent=2)
+            json.dump({"base": BASE, "results": RESULTS, "sessions": {"web_a": sid, "web_b": sid_b}}, fh, ensure_ascii=False, indent=2)
     return 0 if passed == len(RESULTS) else 1
 
 

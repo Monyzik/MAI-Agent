@@ -15,9 +15,11 @@ import logging
 import os
 import shlex
 import sys
+import sysconfig
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from secrets import token_urlsafe
 from time import monotonic
 from typing import Any
 
@@ -25,6 +27,7 @@ from acp import PROTOCOL_VERSION, Client, RequestError, connect_to_agent
 from acp.schema import (
     AgentMessageChunk,
     ClientCapabilities,
+    HttpHeader,
     HttpMcpServer,
     ImageContentBlock,
     Implementation,
@@ -32,8 +35,17 @@ from acp.schema import (
     TextContentBlock,
     UserMessageChunk,
 )
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import get_settings
+from app.ege_confirmation import (
+    CANCEL_COMMAND,
+    CONFIRM_COMMAND,
+    MCP_TURN_HEADER,
+    EgeProposal,
+    track_searches,
+)
+from app.mcp_tools import store_confirmed_ege_results
 from app.safe_logging import log_event
 
 logger = logging.getLogger(__name__)
@@ -111,7 +123,7 @@ class HermesCallbacks(Client):
 
 @dataclass
 class HermesProcess:
-    process: asyncio.subprocess.Process
+    process: asyncio.subprocess.Process | None
     connection: Any
     callbacks: HermesCallbacks
     session_id: str
@@ -119,6 +131,16 @@ class HermesProcess:
     #: Transcript for UI history: seeded from the session/load replay and
     #: appended to after each prompt turn.
     history: list[dict[str, str]] = field(default_factory=list)
+    mcp_token: str = field(default_factory=lambda: token_urlsafe(32))
+    proposal: EgeProposal | None = None
+    stream: asyncio.StreamWriter | None = None
+    reader: asyncio.StreamReader | None = None
+
+    @property
+    def is_running(self) -> bool:
+        if self.stream is not None:
+            return self.reader is not None and not self.stream.is_closing() and not self.reader.at_eof()
+        return self.process is not None and self.process.returncode is None
 
 
 @dataclass
@@ -145,11 +167,18 @@ class HermesClientManager:
             if not entry.users:
                 del self._locks[session_id]
 
-    async def _stop_process(self, process: asyncio.subprocess.Process, connection: Any) -> None:
+    async def _stop_process(
+        self, process: asyncio.subprocess.Process | None, connection: Any,
+        stream: asyncio.StreamWriter | None = None,
+    ) -> None:
         if connection is not None:
             with suppress(Exception):
                 await asyncio.wait_for(connection.close(), timeout=2)
-        if process.returncode is None:
+        if stream is not None:
+            stream.close()
+            with suppress(OSError, TimeoutError):
+                await asyncio.wait_for(stream.wait_closed(), timeout=2)
+        if process is not None and process.returncode is None:
             with suppress(ProcessLookupError):
                 process.terminate()
             try:
@@ -162,39 +191,50 @@ class HermesClientManager:
     async def _start(self, session_id: str, hermes_session_id: str | None) -> HermesProcess:
         started_at = monotonic()
         settings = get_settings()
-        if settings.acp_transport != "stdio":
-            log_event(
-                logger,
-                logging.ERROR,
-                "acp_process_start",
-                channel="acp",
-                outcome="rejected",
-                reason_code="unsupported_transport",
-            )
-            raise HermesUnavailableError("Only ACP stdio transport is supported")
-        try:
-            command = shlex.split(settings.hermes_command)
-        except ValueError as exc:
-            log_event(
-                logger,
-                logging.ERROR,
-                "acp_process_start",
-                channel="acp",
-                outcome="rejected",
-                reason_code="invalid_command",
-            )
-            raise HermesUnavailableError("Invalid HERMES_COMMAND") from exc
-        if not command:
-            log_event(
-                logger,
-                logging.ERROR,
-                "acp_process_start",
-                channel="acp",
-                outcome="rejected",
-                reason_code="empty_command",
-            )
-            raise HermesUnavailableError("HERMES_COMMAND is empty")
-        if command[0] == "hermes-acp":
+        if not settings.acp_socket:
+            if settings.acp_transport != "stdio":
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "acp_process_start",
+                    channel="acp",
+                    outcome="rejected",
+                    reason_code="unsupported_transport",
+                )
+                raise HermesUnavailableError("Only ACP stdio transport is supported")
+            try:
+                command = shlex.split(settings.hermes_command)
+            except ValueError as exc:
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "acp_process_start",
+                    channel="acp",
+                    outcome="rejected",
+                    reason_code="invalid_command",
+                )
+                raise HermesUnavailableError("Invalid HERMES_COMMAND") from exc
+            if not command:
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "acp_process_start",
+                    channel="acp",
+                    outcome="rejected",
+                    reason_code="empty_command",
+                )
+                raise HermesUnavailableError("HERMES_COMMAND is empty")
+            hermes_executable = Path(sysconfig.get_path("scripts"), "hermes-acp")
+            if command[0] != "hermes-acp" and Path(command[0]).resolve() != hermes_executable.resolve():
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "acp_process_start",
+                    channel="acp",
+                    outcome="rejected",
+                    reason_code="unsupported_command",
+                )
+                raise HermesUnavailableError("HERMES_COMMAND must select the installed hermes-acp")
             command = [sys.executable, str(Path(__file__).with_name("safe_acp.py")), *command[1:]]
         cwd = Path(settings.hermes_cwd).resolve()
         if not cwd.is_dir():
@@ -208,16 +248,31 @@ class HermesClientManager:
             )
             raise HermesUnavailableError(f"Hermes working directory does not exist: {cwd}")
 
+        process = None
+        stream = None
         try:
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                cwd=str(cwd),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-                limit=50 * 1024 * 1024,
-                env=os.environ.copy(),
-            )
+            # ACP JSON lines can contain long tool results and inline images.
+            limit = 50 * 1024 * 1024
+            if settings.acp_socket:
+                reader, stream = await asyncio.open_unix_connection(settings.acp_socket, limit=limit)
+                writer = stream
+            else:
+                allowed_env = (
+                    "PATH", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+                    "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "TMP", "TEMP",
+                    "HERMES_HOME", "HERMES_MODEL", "HERMES_BASE_URL",
+                    "HERMES_REASONING_EFFORT", "TIRITH_ENABLED",
+                )
+                process = await asyncio.create_subprocess_exec(
+                    *command,
+                    cwd=str(cwd),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    limit=limit,
+                    env={name: os.environ[name] for name in allowed_env if name in os.environ},
+                )
+                reader, writer = process.stdout, process.stdin
         except OSError as exc:
             log_event(
                 logger,
@@ -231,11 +286,11 @@ class HermesClientManager:
 
         connection = None
         try:
-            if process.stdin is None or process.stdout is None:
+            if writer is None or reader is None:
                 raise HermesUnavailableError("Hermes ACP process did not expose stdio pipes")
             callbacks = HermesCallbacks()
             connection = connect_to_agent(
-                callbacks, process.stdin, process.stdout, use_unstable_protocol=True
+                callbacks, writer, reader, use_unstable_protocol=True
             )
             timeout = settings.acp_startup_timeout_seconds
             await asyncio.wait_for(
@@ -246,10 +301,11 @@ class HermesClientManager:
                 ),
                 timeout=timeout,
             )
+            mcp_token = token_urlsafe(32)
             mcp_server = HttpMcpServer(
                 name="mai-agent",
                 url=settings.mcp_public_url,
-                headers=[],
+                headers=[HttpHeader(name=MCP_TURN_HEADER, value=mcp_token)],
                 type="http",
             )
             if hermes_session_id is None:
@@ -302,15 +358,18 @@ class HermesClientManager:
                 outcome="success",
                 duration_ms=int((monotonic() - started_at) * 1000),
             )
-            return HermesProcess(process, connection, callbacks, hermes_session_id, history=history)
+            return HermesProcess(
+                process, connection, callbacks, hermes_session_id, history=history, mcp_token=mcp_token,
+                stream=stream, reader=reader if stream is not None else None,
+            )
         except HermesSessionLoadError:
-            await self._stop_process(process, connection)
+            await self._stop_process(process, connection, stream)
             raise
         except (HermesUnavailableError, asyncio.CancelledError):
-            await self._stop_process(process, connection)
+            await self._stop_process(process, connection, stream)
             raise
         except Exception as exc:
-            await self._stop_process(process, connection)
+            await self._stop_process(process, connection, stream)
             reason_code = "startup_timeout" if isinstance(exc, TimeoutError) else "startup_failed"
             detail = (
                 "Hermes ACP startup timed out"
@@ -330,7 +389,7 @@ class HermesClientManager:
 
     async def _open(self, session_id: str, previous_id: str | None) -> HermesProcess:
         entry = self._processes.get(session_id)
-        if entry is not None and entry.process.returncode is None:
+        if entry is not None and entry.is_running:
             return entry
         await self._close_unlocked(session_id)
         await self.close_idle()
@@ -386,11 +445,20 @@ class HermesClientManager:
         hermes_session_id: str,
         text: str,
         content_blocks: dict[str, str] | None = None,
+        *,
+        confirmation_actor: str | None = "",
     ) -> tuple[str, str]:
         started_at = monotonic()
         has_image = content_blocks is not None
         async with self._session(session_id):
+            command, _, code = text.strip().partition(" ")
+            if content_blocks is None and command in {CONFIRM_COMMAND, CANCEL_COMMAND}:
+                answer = await self._confirm_ege(
+                    session_id, hermes_session_id, confirmation_actor, command, code.strip()
+                )
+                return answer, hermes_session_id
             entry = await self._open(session_id, hermes_session_id)
+            entry.proposal = None
             entry.callbacks.messages.clear()
             prompt_blocks: list[Any] = [TextContentBlock(type="text", text=text)]
             if content_blocks is not None:
@@ -402,10 +470,11 @@ class HermesClientManager:
                     )
                 )
             try:
-                response = await asyncio.wait_for(
-                    entry.connection.prompt(session_id=entry.session_id, prompt=prompt_blocks),
-                    timeout=get_settings().acp_prompt_timeout_seconds,
-                )
+                with track_searches(entry.mcp_token) as turn:
+                    response = await asyncio.wait_for(
+                        entry.connection.prompt(session_id=entry.session_id, prompt=prompt_blocks),
+                        timeout=get_settings().acp_prompt_timeout_seconds,
+                    )
             except asyncio.CancelledError:
                 await self._close_unlocked(session_id)
                 raise
@@ -454,30 +523,22 @@ class HermesClientManager:
                 )
                 return "", entry.session_id
             answer = "".join(entry.callbacks.messages).strip()
-            # ACP 0.19 can report executor exceptions as an end_turn text chunk.
-            if answer.startswith(
-                (
-                    "Error:",
-                    "API call failed after ",
-                    "Invalid API response after ",
-                    "Billing or credits exhausted:",
-                    "Model generated invalid tool call:",
-                    "I apologize, but I encountered an error",
-                    "I apologize, but I encountered repeated errors",
-                )
+            if (
+                answer and response.stop_reason == "end_turn" and confirmation_actor is not None
+                and turn.snapshot is not None and turn.snapshot.scores
             ):
-                log_event(
-                    logger,
-                    logging.ERROR,
-                    "acp_prompt",
-                    channel="acp",
-                    outcome="error",
-                    reason_code="model_failed",
+                entry.proposal = EgeProposal.create(turn.snapshot, confirmation_actor)
+                scores = ", ".join(
+                    f"{subject} ({year}) — {score}" for subject, year, score in turn.snapshot.scores
                 )
-                raise HermesUnavailableError("Hermes response unavailable")
+                answer += (
+                    f"\n\nРезультаты для переноса: {scores}. "
+                    f"Для подтверждения в течение 5 минут отправьте "
+                    f"{CONFIRM_COMMAND} {entry.proposal.code}. Для отказа отправьте {CANCEL_COMMAND}."
+                )
             if answer:
                 entry.history.append({"role": "user", "content": text})
-                entry.history.append({"role": "assistant", "content": answer})
+                entry.history.append({"role": "assistant", "content": "".join(entry.callbacks.messages).strip()})
             log_event(
                 logger,
                 logging.INFO,
@@ -489,7 +550,35 @@ class HermesClientManager:
                 text_length=len(text),
                 duration_ms=int((monotonic() - started_at) * 1000),
             )
+            # An empty turn can still have invoked tools. Let the caller show
+            # the failure instead of automatically repeating the action.
             return answer, entry.session_id
+
+    async def _confirm_ege(
+        self, session_id: str, hermes_session_id: str, actor: str | None, command: str, code: str
+    ) -> str:
+        entry = self._processes.get(session_id)
+        if entry is None or entry.session_id != hermes_session_id or not entry.is_running:
+            return "Нет действующего результата для переноса. Выполните поиск ЕГЭ заново."
+        proposal = entry.proposal
+        if proposal is None or proposal.actor != actor:
+            return "Нет действующего результата для переноса. Выполните поиск ЕГЭ заново."
+        if command == CANCEL_COMMAND:
+            entry.proposal = None
+            return "Перенос результатов отменён."
+        if proposal.expires_at <= monotonic():
+            entry.proposal = None
+            return "Срок подтверждения истёк. Выполните поиск ЕГЭ заново."
+        if code != proposal.code:
+            return "Код подтверждения не совпадает. Проверьте команду в ответе на поиск."
+        entry.proposal = None
+        try:
+            stored = await asyncio.to_thread(store_confirmed_ege_results, proposal.snapshot)
+        except SQLAlchemyError:
+            return "Перенос недоступен. Выполните поиск ЕГЭ заново."
+        if not stored:
+            return "Результаты изменились или не удалось однозначно связать запись. Выполните поиск заново."
+        return "Подтверждённые результаты перенесены."
 
     async def history(self, session_id: str, hermes_session_id: str | None) -> list[dict[str, str]]:
         """Return the session transcript as captured from Hermes.
@@ -512,14 +601,14 @@ class HermesClientManager:
     async def _close_unlocked(self, session_id: str) -> None:
         entry = self._processes.pop(session_id, None)
         if entry is not None:
-            await self._stop_process(entry.process, entry.connection)
+            await self._stop_process(entry.process, entry.connection, entry.stream)
 
     async def close_idle(self) -> None:
         deadline = monotonic() - get_settings().hermes_idle_timeout_seconds
         for session_id, entry in list(self._processes.items()):
             if session_id in self._locks or self._processes.get(session_id) is not entry:
                 continue
-            if entry.process.returncode is not None or entry.last_used <= deadline:
+            if not entry.is_running or entry.last_used <= deadline:
                 async with self._session(session_id):
                     await self._close_unlocked(session_id)
 

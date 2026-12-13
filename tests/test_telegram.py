@@ -4,13 +4,16 @@ Mocked: the Telegram Bot API network and the Hermes ACP layer
 (``hermes_manager``). The DB is the real test database.
 """
 import base64
+from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
-from app.hermes_client import hermes_manager, IMAGE_INLINE_INSTRUCTION
 from app import telegram_service as tg_module
-from app.models import AgentSession
 from app.db import SessionLocal
+from app.hermes_client import IMAGE_INLINE_INSTRUCTION, hermes_manager
+from app.models import AgentSession
+from conftest import IMAGE_MARKER
+from PIL import Image
 
 
 class FakeBotAPI:
@@ -59,7 +62,7 @@ def _install_fake_bot(monkeypatch, fake: FakeBotAPI):
 
 
 def _mock_hermes(monkeypatch, hermes_session_id="hermes-tg-1"):
-    state = {"started": [], "prompts": [], "resets": []}
+    state = {"started": [], "prompts": [], "resets": [], "confirmation_actors": []}
 
     async def fake_start(session_id):
         state["started"].append(session_id)
@@ -69,8 +72,11 @@ def _mock_hermes(monkeypatch, hermes_session_id="hermes-tg-1"):
         state["resets"].append(session_id)
         return f"{hermes_session_id}-reset{len(state['resets'])}"
 
-    async def fake_prompt(session_id, hermes_session_id, text, content_blocks=None):
+    async def fake_prompt(
+        session_id, hermes_session_id, text, content_blocks=None, *, confirmation_actor=""
+    ):
         state["prompts"].append((session_id, hermes_session_id, text, content_blocks))
+        state["confirmation_actors"].append(confirmation_actor)
         return "отвечу", hermes_session_id
 
     monkeypatch.setattr(hermes_manager, "start_session", fake_start)
@@ -80,7 +86,7 @@ def _mock_hermes(monkeypatch, hermes_session_id="hermes-tg-1"):
 
 
 def _update(update_id: int, chat_id: int, text: str | None = None, photos: bool = False):
-    message: dict = {"chat": {"id": chat_id}, "message_id": update_id}
+    message: dict = {"chat": {"id": chat_id, "type": "private"}, "message_id": update_id}
     if text is not None:
         message["text"] = text
     if photos:
@@ -117,6 +123,25 @@ def test_start_creates_session_and_greets(client, monkeypatch):
     assert fake.sent[-1] == "MAI-Agent готов к работе. Напишите вопрос."
 
 
+@pytest.mark.parametrize("text, photos", [("Вопрос о баллах", False), (None, True)])
+def test_group_updates_never_create_sessions_or_call_hermes(client, monkeypatch, text, photos):
+    import asyncio
+
+    state = _mock_hermes(monkeypatch)
+    fake = FakeBotAPI()
+    _install_fake_bot(monkeypatch, fake)
+    chat_id = -123
+    update = _update(1, chat_id, text, photos)
+    update["message"]["chat"]["type"] = "supergroup"
+
+    asyncio.run(tg_module.telegram_service._handle_update("token", update))
+
+    assert not _telegram_sessions(chat_id)
+    assert not any(state.values())
+    assert [method for method, _ in fake.calls] == ["sendMessage"]
+    assert fake.sent == ["Откройте личный чат с ботом, чтобы обратиться к агенту."]
+
+
 def test_text_message_auto_creates_session_and_replies(client, monkeypatch):
     state = _mock_hermes(monkeypatch)
     fake = FakeBotAPI()
@@ -136,28 +161,72 @@ def test_text_message_auto_creates_session_and_replies(client, monkeypatch):
     assert hermes_session_id == session.hermes_session_id
     assert text == "Привет, МАИ"
     assert content_blocks is None
+    assert state["confirmation_actors"] == ["42"]
     assert fake.sent == ["отвечу"]
 
 
-def test_photo_goes_to_hermes_with_image_blocks(client, monkeypatch):
+@pytest.mark.parametrize("image_format", ["PNG", "JPEG", "GIF", "WEBP"])
+def test_photo_goes_to_hermes_with_image_blocks(
+    client, monkeypatch, image_with_metadata, image_format,
+):
     state = _mock_hermes(monkeypatch)
-    fake = FakeBotAPI(file_content=b"\x89PNG\r\n\x1a\nfake-png")
+    fake = FakeBotAPI(file_content=image_with_metadata(image_format), file_path="photo.bin")
     _install_fake_bot(monkeypatch, fake)
     import asyncio
 
-    asyncio.run(
-        tg_module.telegram_service._handle_update(
-            "token", _update(1, 42, None, photos=True)
-        )
-    )
+    update = _update(1, 42, None, photos=True)
+    update["message"]["caption"] = "Describe the diagram"
+    asyncio.run(tg_module.telegram_service._handle_update("token", update))
 
     sessions = _telegram_sessions(42)
     assert len(sessions) == 1
     (app_session_id, hermes_session_id, text, content_blocks) = state["prompts"][0]
     assert text.startswith(IMAGE_INLINE_INSTRUCTION)
+    assert text.endswith("Describe the diagram")
     assert content_blocks is not None
-    assert content_blocks["mime_type"] == "image/png"
-    assert base64.b64decode(content_blocks["data"]) == b"\x89PNG\r\n\x1a\nfake-png"
+    assert content_blocks["mime_type"] == f"image/{image_format.lower()}"
+    actual = base64.b64decode(content_blocks["data"])
+    assert IMAGE_MARKER in fake.file_content and IMAGE_MARKER not in actual
+    with Image.open(BytesIO(actual)) as image:
+        image.load()
+        assert image.format == image_format
+        assert not image.getexif()
+
+
+def test_bad_photo_is_not_forwarded(monkeypatch):
+    import asyncio
+
+    state = _mock_hermes(monkeypatch)
+    fake = FakeBotAPI(file_content=b"broken")
+    _install_fake_bot(monkeypatch, fake)
+    asyncio.run(tg_module.telegram_service._handle_update("token", _update(1, 42, photos=True)))
+    assert state["prompts"] == []
+    assert fake.sent == ["Изображение повреждено или его формат не поддерживается."]
+
+
+def test_send_message_http_payload_disables_preview_and_sanitizes_url(monkeypatch):
+    import asyncio
+    import json
+
+    import httpx
+
+    actual = []
+
+    def receive(request):
+        actual.append(json.loads(request.content))
+        assert request.url.path.endswith("/sendMessage")
+        return httpx.Response(200, json={"ok": True})
+
+    def client(**kwargs):
+        return real_client(transport=httpx.MockTransport(receive))
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(tg_module.httpx, "AsyncClient", client)
+    public = "https://priem.mai.ru/base/score/"
+    asyncio.run(tg_module.telegram_service._send("synthetic", "42", f"{public}?token=SYNTHETIC_PRIVATE"))
+    assert actual == [{
+        "chat_id": "42", "text": public, "link_preview_options": {"is_disabled": True},
+    }]
 
 
 def test_two_chats_get_separate_sessions(client, monkeypatch):
@@ -267,6 +336,7 @@ def test_new_command_end_to_end_with_real_manager(client, monkeypatch):
     """Real HermesClientManager (fake ACP layer) + real telegram service:
     /new must open a NEW Hermes session and route the next message there."""
     import asyncio
+
     from app import hermes_client
 
     processes, connections = [], []
@@ -369,7 +439,7 @@ def test_slow_hermes_turn_times_out_and_next_update_is_processed(client, monkeyp
         _update(10, 777, text="synthetic closed field"),
         {
             "update_id": 11,
-            "message": {"chat": {"id": 777}, "document": {"file_name": "audit.txt"}},
+            "message": {"chat": {"id": 777, "type": "private"}, "document": {"file_name": "audit.txt"}},
         },
     ]
 
