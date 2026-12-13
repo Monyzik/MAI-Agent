@@ -14,6 +14,8 @@ import asyncio
 import logging
 import os
 import shlex
+import sys
+import sysconfig
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +46,7 @@ from app.ege_confirmation import (
     track_searches,
 )
 from app.mcp_tools import store_confirmed_ege_results
+from app.safe_logging import log_event
 
 logger = logging.getLogger(__name__)
 
@@ -94,15 +97,21 @@ class HermesCallbacks(Client):
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
         if self.replaying:
-            if isinstance(update, UserMessageChunk) and isinstance(update.content, TextContentBlock):
+            if isinstance(update, UserMessageChunk) and isinstance(
+                update.content, TextContentBlock
+            ):
                 self._append_replay("user", update.content.text)
-            elif isinstance(update, AgentMessageChunk) and isinstance(update.content, TextContentBlock):
+            elif isinstance(update, AgentMessageChunk) and isinstance(
+                update.content, TextContentBlock
+            ):
                 self._append_replay("assistant", update.content.text)
             return
         if isinstance(update, AgentMessageChunk) and isinstance(update.content, TextContentBlock):
             self.messages.append(update.content.text)
 
-    async def request_permission(self, session_id: str, tool_call: Any, options: Any, **kwargs: Any):
+    async def request_permission(
+        self, session_id: str, tool_call: Any, options: Any, **kwargs: Any
+    ):
         return RequestPermissionResponse(outcome={"outcome": "cancelled"})
 
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -180,9 +189,63 @@ class HermesClientManager:
                 await process.wait()
 
     async def _start(self, session_id: str, hermes_session_id: str | None) -> HermesProcess:
+        started_at = monotonic()
         settings = get_settings()
+        if not settings.acp_socket:
+            if settings.acp_transport != "stdio":
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "acp_process_start",
+                    channel="acp",
+                    outcome="rejected",
+                    reason_code="unsupported_transport",
+                )
+                raise HermesUnavailableError("Only ACP stdio transport is supported")
+            try:
+                command = shlex.split(settings.hermes_command)
+            except ValueError as exc:
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "acp_process_start",
+                    channel="acp",
+                    outcome="rejected",
+                    reason_code="invalid_command",
+                )
+                raise HermesUnavailableError("Invalid HERMES_COMMAND") from exc
+            if not command:
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "acp_process_start",
+                    channel="acp",
+                    outcome="rejected",
+                    reason_code="empty_command",
+                )
+                raise HermesUnavailableError("HERMES_COMMAND is empty")
+            hermes_executable = Path(sysconfig.get_path("scripts"), "hermes-acp")
+            if command[0] != "hermes-acp" and Path(command[0]).resolve() != hermes_executable.resolve():
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "acp_process_start",
+                    channel="acp",
+                    outcome="rejected",
+                    reason_code="unsupported_command",
+                )
+                raise HermesUnavailableError("HERMES_COMMAND must select the installed hermes-acp")
+            command = [sys.executable, str(Path(__file__).with_name("safe_acp.py")), *command[1:]]
         cwd = Path(settings.hermes_cwd).resolve()
         if not cwd.is_dir():
+            log_event(
+                logger,
+                logging.ERROR,
+                "acp_process_start",
+                channel="acp",
+                outcome="rejected",
+                reason_code="missing_cwd",
+            )
             raise HermesUnavailableError(f"Hermes working directory does not exist: {cwd}")
 
         process = None
@@ -194,11 +257,6 @@ class HermesClientManager:
                 reader, stream = await asyncio.open_unix_connection(settings.acp_socket, limit=limit)
                 writer = stream
             else:
-                if settings.acp_transport != "stdio":
-                    raise HermesUnavailableError("Only ACP stdio transport is supported")
-                command = shlex.split(settings.hermes_command)
-                if not command:
-                    raise HermesUnavailableError("HERMES_COMMAND is empty")
                 allowed_env = (
                     "PATH", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
                     "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "TMP", "TEMP",
@@ -215,7 +273,15 @@ class HermesClientManager:
                     env={name: os.environ[name] for name in allowed_env if name in os.environ},
                 )
                 reader, writer = process.stdout, process.stdin
-        except (OSError, ValueError) as exc:
+        except OSError as exc:
+            log_event(
+                logger,
+                logging.ERROR,
+                "acp_process_start",
+                channel="acp",
+                outcome="error",
+                reason_code="spawn_os_error",
+            )
             raise HermesUnavailableError("Unable to start Hermes ACP") from exc
 
         connection = None
@@ -264,24 +330,60 @@ class HermesClientManager:
                     finally:
                         callbacks.replaying = False
                 except RequestError as exc:
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "acp_session_load",
+                        channel="acp",
+                        outcome="rejected",
+                        reason_code="session_load_rejected",
+                    )
                     raise HermesSessionLoadError("Hermes rejected the stored session") from exc
-                # Hermes returns null for a missing session. ACP SDK 0.9
-                # converts it into an empty LoadSessionResponse.
                 if loaded is None or not loaded.model_fields_set:
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "acp_session_load",
+                        channel="acp",
+                        outcome="rejected",
+                        reason_code="session_not_found",
+                    )
                     raise HermesSessionLoadError("Hermes no longer has the stored session")
                 history = list(callbacks.replay)
+            log_event(
+                logger,
+                logging.INFO,
+                "acp_process_start",
+                channel="acp",
+                outcome="success",
+                duration_ms=int((monotonic() - started_at) * 1000),
+            )
             return HermesProcess(
                 process, connection, callbacks, hermes_session_id, history=history, mcp_token=mcp_token,
                 stream=stream, reader=reader if stream is not None else None,
             )
+        except HermesSessionLoadError:
+            await self._stop_process(process, connection, stream)
+            raise
         except (HermesUnavailableError, asyncio.CancelledError):
             await self._stop_process(process, connection, stream)
             raise
         except Exception as exc:
             await self._stop_process(process, connection, stream)
+            reason_code = "startup_timeout" if isinstance(exc, TimeoutError) else "startup_failed"
             detail = (
                 "Hermes ACP startup timed out"
-                if isinstance(exc, TimeoutError) else "Hermes ACP startup failed"
+                if isinstance(exc, TimeoutError)
+                else "Hermes ACP startup failed"
+            )
+            log_event(
+                logger,
+                logging.ERROR,
+                "acp_process_start",
+                channel="acp",
+                outcome="error",
+                reason_code=reason_code,
+                duration_ms=int((monotonic() - started_at) * 1000),
             )
             raise HermesUnavailableError(detail) from exc
 
@@ -292,16 +394,28 @@ class HermesClientManager:
         await self._close_unlocked(session_id)
         await self.close_idle()
         if len(self._processes) + self._starting >= get_settings().hermes_max_processes:
+            log_event(
+                logger,
+                logging.WARNING,
+                "acp_session_open",
+                channel="acp",
+                outcome="rejected",
+                reason_code="max_processes_reached",
+            )
             raise HermesUnavailableError("Hermes is busy. Please retry.")
         self._starting += 1
         try:
             try:
                 entry = await self._start(session_id, previous_id)
             except HermesSessionLoadError:
-                # Hermes lost the stored session (e.g. its state store was
-                # reset): start fresh; long-term MEMORY.md survives in the
-                # profile, the transcript does not.
-                logger.info("Opening a fresh Hermes session for app session %s", session_id)
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "acp_session_fallback",
+                    channel="acp",
+                    outcome="success",
+                    reason_code="fresh_session_opened",
+                )
                 entry = await self._start(session_id, None)
             self._processes[session_id] = entry
             return entry
@@ -334,6 +448,8 @@ class HermesClientManager:
         *,
         confirmation_actor: str | None = "",
     ) -> tuple[str, str]:
+        started_at = monotonic()
+        has_image = content_blocks is not None
         async with self._session(session_id):
             command, _, code = text.strip().partition(" ")
             if content_blocks is None and command in {CONFIRM_COMMAND, CANCEL_COMMAND}:
@@ -364,17 +480,48 @@ class HermesClientManager:
                 raise
             except Exception as exc:
                 await self._close_unlocked(session_id)
+                reason_code = "prompt_timeout" if isinstance(exc, TimeoutError) else "prompt_failed"
                 detail = (
                     "Hermes ACP prompt timed out"
-                    if isinstance(exc, TimeoutError) else "Hermes ACP prompt failed"
+                    if isinstance(exc, TimeoutError)
+                    else "Hermes ACP prompt failed"
+                )
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "acp_prompt",
+                    channel="acp",
+                    outcome="error",
+                    reason_code=reason_code,
+                    has_text=bool(text),
+                    has_image=has_image,
+                    text_length=len(text),
+                    duration_ms=int((monotonic() - started_at) * 1000),
                 )
                 raise HermesUnavailableError(detail) from exc
             finally:
                 entry.last_used = monotonic()
             if response.stop_reason == "cancelled":
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "acp_prompt",
+                    channel="acp",
+                    outcome="rejected",
+                    reason_code="prompt_cancelled",
+                    duration_ms=int((monotonic() - started_at) * 1000),
+                )
                 raise HermesUnavailableError("Hermes ACP prompt was cancelled")
             if response.stop_reason not in ("end_turn", "max_tokens"):
-                logger.warning("Hermes ACP prompt stop_reason=%s", response.stop_reason)
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "acp_prompt_stop",
+                    channel="acp",
+                    outcome="rejected",
+                    reason_code="unexpected_stop_reason",
+                )
+                return "", entry.session_id
             answer = "".join(entry.callbacks.messages).strip()
             if (
                 answer and response.stop_reason == "end_turn" and confirmation_actor is not None
@@ -392,6 +539,17 @@ class HermesClientManager:
             if answer:
                 entry.history.append({"role": "user", "content": text})
                 entry.history.append({"role": "assistant", "content": "".join(entry.callbacks.messages).strip()})
+            log_event(
+                logger,
+                logging.INFO,
+                "acp_prompt",
+                channel="acp",
+                outcome="success",
+                has_text=bool(text),
+                has_image=has_image,
+                text_length=len(text),
+                duration_ms=int((monotonic() - started_at) * 1000),
+            )
             # An empty turn can still have invoked tools. Let the caller show
             # the failure instead of automatically repeating the action.
             return answer, entry.session_id

@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import sys
 from contextlib import suppress
 from pathlib import Path
 
@@ -32,7 +33,8 @@ async def serve_acp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) 
     process = None
     try:
         process = await asyncio.create_subprocess_exec(
-            "hermes-acp",
+            sys.executable,
+            str(Path(__file__).with_name("safe_acp.py")),
             cwd="/workspace",
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,

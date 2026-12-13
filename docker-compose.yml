@@ -2,6 +2,9 @@ services:
   postgres:
     image: pgvector/pgvector:pg16
     networks: [data]
+    # Query errors can include SQL and user input in the primary message.
+    # MCP records an application-side error code. Keep PostgreSQL lifecycle logs.
+    command: ["postgres", "-c", "log_min_messages=log", "-c", "log_min_error_statement=panic"]
     environment:
       # The service (operational) database only. The agent's own database
       # (mai_agent) and the synthetic ФИС ГИА database (mai_fis_gia) are
@@ -36,6 +39,7 @@ services:
       MAI_PUBLIC_CA_BUNDLE: /app/certs/mai-api-ca-chain.pem
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_POLLING_TIMEOUT_SECONDS: ${TELEGRAM_POLLING_TIMEOUT_SECONDS:-10}
+      TELEGRAM_RESPONSE_TIMEOUT_SECONDS: ${TELEGRAM_RESPONSE_TIMEOUT_SECONDS:-90}
     command: ["sh", "-c", "python -m app.init_databases && alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=3).close()"]

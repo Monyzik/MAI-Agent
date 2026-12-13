@@ -70,7 +70,9 @@ async def create_session(
     except HermesUnavailableError as exc:
         db.delete(session)
         db.commit()
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=503, detail="Агент временно недоступен. Попробуйте позже."
+        ) from exc
     db.commit()
     return _session_dict(session)
 
@@ -81,9 +83,7 @@ def get_session(session_id: UUID, db: Session = Depends(get_db)) -> dict[str, ob
 
 
 @router.get("/sessions/{session_id}/messages")
-async def list_messages(
-    session_id: UUID, db: Session = Depends(get_db)
-) -> list[dict[str, object]]:
+async def list_messages(session_id: UUID, db: Session = Depends(get_db)) -> list[dict[str, object]]:
     session = _session_or_404(db, session_id)
     if not session.hermes_session_id:
         return []
@@ -95,7 +95,9 @@ async def list_messages(
             for message in messages
         ]
     except HermesUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=503, detail="Агент временно недоступен. Попробуйте позже."
+        ) from exc
 
 
 @router.post("/sessions/{session_id}/messages")
@@ -135,14 +137,16 @@ async def send_message(
             content_blocks=content_blocks,
         )
     except HermesUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=503, detail="Агент временно недоступен. Попробуйте позже."
+        ) from exc
     if used_hermes_session_id and used_hermes_session_id != session.hermes_session_id:
         # Stale session after a restart: the manager fell back to a fresh
         # Hermes session — persist it for the next message.
         session.hermes_session_id = used_hermes_session_id
     db.commit()
     if not response:
-        raise HTTPException(status_code=502, detail="Hermes returned an empty response")
+        raise HTTPException(status_code=502, detail="Агент не ответил. Повторите запрос позже.")
     return {"role": "assistant", "content": public_chat_links(response)}
 
 
