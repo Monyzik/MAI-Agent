@@ -72,6 +72,10 @@ def proxy(binary, root, tmp, port):
         public = probe.getsockname()[1]
     conf = (root / "frontend/nginx.conf").read_text(encoding="utf8")
     # Same locations and log formats. Only endpoints and file destinations change.
+    listener_include = "include /etc/nginx/mai-agent/listener.conf;"
+    if listener_include in conf:
+        listener = (root / "frontend/nginx/local-listener.conf").read_text(encoding="utf8").strip()
+        conf = conf.replace(listener_include, listener)
     conf = conf.replace("listen 80;", f"listen 127.0.0.1:{public};")
     conf = conf.replace("backend:8000", f"127.0.0.1:{port}")
     conf = conf.replace("/var/log/nginx/access.log", "logs/access.log")
@@ -211,9 +215,11 @@ async def telegram(capture):
     import httpx
     from app.hermes_client import HermesUnavailableError, hermes_manager
     from app.telegram_service import TelegramService
+    from e2e_minimal_agent import make_png
 
     service = TelegramService()
-    photo = {"photo": [{"file_id": MARK, "file_size": 10}], "caption": MARK}
+    photo_bytes = make_png()
+    photo = {"photo": [{"file_id": MARK, "file_size": len(photo_bytes)}], "caption": MARK}
     cases = [
         ("tg_text", {"text": MARK}, "success", "telegram_message_reply"),
         ("tg_photo", photo, "success", "telegram_message_reply"),
@@ -244,9 +250,9 @@ async def telegram(capture):
                 if case == "tg_api":
                     return httpx.Response(503, text=MARK)
                 return httpx.Response(
-                    200, json={"ok": True, "result": {"file_path": MARK + ".jpg"}}
+                    200, json={"ok": True, "result": {"file_path": MARK + ".png"}}
                 )
-            return httpx.Response(200, content=b"test")
+            return httpx.Response(200, content=photo_bytes)
 
         def client(**kwargs):
             return real_client(
@@ -265,7 +271,7 @@ async def telegram(capture):
         ):
             update = {
                 "update_id": 101,
-                "message": {"chat": {"id": int(CHAT)}, **message},
+                "message": {"chat": {"id": int(CHAT), "type": "private"}, **message},
             }
             await service._process_updates(TOKEN, "123456", [update], 101, 0)
         text = capture.getvalue()[start:]
@@ -320,11 +326,14 @@ async def tools(capture):
             {"full_name": MARK, "date_of_birth": "2008-03-14"},
             raise_on_error=False,
         )
-        if (
-            result.is_error
-            or result.data["match_count"] != 1
-            or result.data["matches"][0]["results"][0]["score"] != 87
-        ):
+        if result.is_error or not isinstance(result.data, dict):
+            raise RuntimeError("unexpected FIS search result")
+        if "matches" in result.data:
+            matches = result.data["matches"]
+            scores = matches[0]["results"] if result.data.get("match_count") == len(matches) == 1 else []
+        else:
+            scores = result.data.get("results", [])
+        if len(scores) != 1 or scores[0]["score"] != 87:
             raise RuntimeError("unexpected FIS search result")
         text = capture.getvalue()[start:]
         measure(
@@ -381,6 +390,7 @@ async def acp(capture):
             callbacks=callbacks,
             history=[],
             session_id=MARK,
+            mcp_token=MARK,
         )
         start = capture.tell()
         with patch.object(manager, "_open", AsyncMock(return_value=entry)):
