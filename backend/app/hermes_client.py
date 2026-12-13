@@ -400,7 +400,7 @@ class HermesClientManager:
         self, session_id: str, hermes_session_id: str, actor: str | None, command: str, code: str
     ) -> str:
         entry = self._processes.get(session_id)
-        if entry is None or entry.session_id != hermes_session_id or entry.process.returncode is not None:
+        if entry is None or entry.session_id != hermes_session_id or not entry.is_running:
             return "Нет действующего результата для переноса. Выполните поиск ЕГЭ заново."
         proposal = entry.proposal
         if proposal is None or proposal.actor != actor:
