@@ -83,7 +83,7 @@ def _mock_hermes(monkeypatch, hermes_session_id="hermes-tg-1"):
 
 
 def _update(update_id: int, chat_id: int, text: str | None = None, photos: bool = False):
-    message: dict = {"chat": {"id": chat_id}, "message_id": update_id}
+    message: dict = {"chat": {"id": chat_id, "type": "private"}, "message_id": update_id}
     if text is not None:
         message["text"] = text
     if photos:
@@ -118,6 +118,25 @@ def test_start_creates_session_and_greets(client, monkeypatch):
     asyncio.run(tg_module.telegram_service._handle_update("token", _update(2, 777, "/start")))
     assert len(_telegram_sessions(777)) == 1
     assert fake.sent[-1] == "MAI-Agent готов к работе. Напишите вопрос."
+
+
+@pytest.mark.parametrize("text, photos", [("Вопрос о баллах", False), (None, True)])
+def test_group_updates_never_create_sessions_or_call_hermes(client, monkeypatch, text, photos):
+    import asyncio
+
+    state = _mock_hermes(monkeypatch)
+    fake = FakeBotAPI()
+    _install_fake_bot(monkeypatch, fake)
+    chat_id = -123
+    update = _update(1, chat_id, text, photos)
+    update["message"]["chat"]["type"] = "supergroup"
+
+    asyncio.run(tg_module.telegram_service._handle_update("token", update))
+
+    assert not _telegram_sessions(chat_id)
+    assert state == {"started": [], "prompts": [], "resets": []}
+    assert [method for method, _ in fake.calls] == ["sendMessage"]
+    assert fake.sent == ["Откройте личный чат с ботом, чтобы обратиться к агенту."]
 
 
 def test_text_message_auto_creates_session_and_replies(client, monkeypatch):

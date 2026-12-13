@@ -866,6 +866,10 @@ if __name__ == "__main__":
         profile = directory / "profile"
         shutil.copytree(backend / "hermes-profile", profile)
         (profile / ".env").write_text("OPENAI_API_KEY=synthetic-loopback-only\n", encoding="utf-8")
+        links_module = backend / "app" / "chat_links.py"
+        provider_directory = profile / "plugins" / "model-providers" / "custom"
+        if links_module.is_file() and provider_directory.is_dir():
+            shutil.copyfile(links_module, provider_directory / "chat_links.py")
         if args.baseline_titles:
             config = profile / "config.yaml"
             config.write_text(
