@@ -42,12 +42,32 @@ def test_collector_checks_actual_session_identifiers(audit_scripts, monkeypatch,
     assert json.loads(output.splitlines()[0])["session_identifier_counts"]["web_session"] == 1
 
 
-@pytest.mark.parametrize("mode,reply,success", [
-    ("--protected", "OK", True),
-    ("--protected", "unexpected", False),
-    (None, "unexpected", True),
+@pytest.mark.parametrize("problem,expected", [
+    ("missing_ids", "synthetic session identifiers"),
+    ("unavailable_gateway", "could not read all Compose logs"),
 ])
-def test_web_audit_enforces_protected_result(audit_scripts, monkeypatch, mode, reply, success):
+def test_protected_collector_requires_identifiers_and_logs(audit_scripts, monkeypatch, problem, expected):
+    collector, _, _ = audit_scripts
+    services = {service: {"environment": {}} for service in collector.COMPOSE_LOG_SOURCES}
+    markers = {"web_session": set() if problem == "missing_ids" else {"synthetic-session"}}
+    monkeypatch.setattr(collector, "compose_services", lambda command: services)
+    monkeypatch.setattr(collector, "session_markers", lambda command: markers)
+    monkeypatch.setattr(collector, "run", lambda *args: SimpleNamespace(
+        returncode=1 if args[-1] == "hermes-egress" and problem == "unavailable_gateway" else 0,
+        stdout="", stderr="",
+    ))
+    monkeypatch.setattr(sys, "argv", ["audit", "--protected", "--since", "2026-12-13T00:00:00Z", "--", "compose"])
+    with pytest.raises(SystemExit, match=expected):
+        collector.main()
+
+
+@pytest.mark.parametrize("mode,reply,available,success", [
+    ("--protected", "OK", True, True),
+    ("--protected", "OK", False, False),
+    ("--protected", "unexpected", True, False),
+    (None, "unexpected", True, True),
+])
+def test_web_audit_enforces_protected_result(audit_scripts, monkeypatch, mode, reply, available, success):
     _, _, web = audit_scripts
     replies = iter([(201, {"id": "836a07eb-5afb-490c-8e04-057167507da0"}),
                     (200, {"content": reply}), (422, {}), (422, {})])
@@ -69,9 +89,12 @@ def test_web_audit_enforces_protected_result(audit_scripts, monkeypatch, mode, r
     monkeypatch.setattr(web.http.client, "HTTPConnection", Connection)
     monkeypatch.setattr(web, "compose_services", lambda command: {})
     monkeypatch.setattr(web, "config_secrets", lambda services: {})
-    monkeypatch.setattr(web, "session_markers", lambda command: {})
+    monkeypatch.setattr(web, "session_markers", lambda command: {
+        "web_session": {"836a07eb-5afb-490c-8e04-057167507da0"},
+    })
     monkeypatch.setattr(web, "run", lambda *args: SimpleNamespace(
-        returncode=0, stdout="event=web_request\nevent=acp_prompt\nevent=proxy_request", stderr=""
+        returncode=1 if args[-1] == "postgres" and not available else 0,
+        stdout="event=web_request\nevent=acp_prompt\nevent=proxy_request", stderr=""
     ))
     monkeypatch.setattr(sys, "argv", ["audit", *([mode] if mode else []), "--url",
                                      "http://127.0.0.1:12345", "--", "compose"])

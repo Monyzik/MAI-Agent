@@ -21,6 +21,9 @@ MARKERS = {
     "sql": "MAI_LIVE_SQL_FIELD",
     "query": "MAI_LIVE_QUERY_FIELD",
 }
+COMPOSE_LOG_SOURCES = ("backend", "frontend", "postgres", "hermes", "hermes-egress")
+HERMES_LOG_FILES = ("agent.log", "errors.log")
+
 EVENTS = {
     "telegram_text": r"Telegram update \d+: TEXT|event=telegram_update_received[^\n]*has_text=True has_image=False",
     "telegram_photo": r"Telegram update \d+: PHOTO|event=telegram_update_received[^\n]*has_image=True",
@@ -57,8 +60,12 @@ def compose_services(command):
         raise SystemExit("Unable to read effective audit configuration")
     try:
         return json.loads(result.stdout)["services"]
-    except (ValueError, KeyError) as exc:
+    except (ValueError, KeyError):
         raise SystemExit("Unexpected audit configuration format") from None
+
+
+def compose_log_sources(services):
+    return (*COMPOSE_LOG_SOURCES[:3], *(service for service in COMPOSE_LOG_SOURCES[3:] if service in services))
 
 
 def config_secrets(services):
@@ -149,10 +156,9 @@ def main():
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", args.since):
         parser.error("--since must be a UTC timestamp with second precision")
     required = []
-    sources = ("backend", "frontend", "postgres", "agent.log", "errors.log")
     for requirement in args.require_event:
         source, _, event = requirement.partition(":")
-        if source not in sources or event not in EVENTS:
+        if source not in (*COMPOSE_LOG_SOURCES, *HERMES_LOG_FILES) or event not in EVENTS:
             parser.error("--require-event must select a known source and event")
         required.append((source, event))
     if required and not args.protected:
@@ -161,14 +167,15 @@ def main():
     services = compose_services(command)
     identifiers = session_markers(command)
     markers = {**MARKERS, **config_secrets(services), **(identifiers or {})}
+    compose_sources = compose_log_sources(services)
     rows = {}
-    for service in sources[:3]:
+    for service in compose_sources:
         result = run(command, "logs", "--no-log-prefix", "--since", args.since, service)
         raw = log_out(result) if result.returncode == 0 else ""
         rows[service] = summarize(service, raw, result.returncode == 0, markers)
     since = args.since.replace("T", " ").removesuffix("Z")
     hermes_service = "hermes" if "hermes" in services else "backend"
-    for filename in sources[3:]:
+    for filename in HERMES_LOG_FILES:
         result = run(command, "exec", "-T", hermes_service, "sh", "-c",
                      'cat "${HERMES_HOME:-/root/.hermes}/logs/$1" 2>/dev/null', "sh", filename)
         raw = "\n".join(since_file(result.stdout, since))
@@ -180,9 +187,14 @@ def main():
     for row in rows.values():
         print(json.dumps(row))
     if args.protected:
-        if identifiers is None or any(row["disclosures"] for row in rows.values()):
+        if not identifiers or not any(identifiers.values()):
+            raise SystemExit("Protected audit did not find any synthetic session identifiers")
+        if any(not rows[service]["available"] for service in compose_sources):
+            raise SystemExit("Protected audit could not read all Compose logs")
+        if any(row["disclosures"] for row in rows.values()):
             raise SystemExit("Protected audit did not pass the disclosure check")
-        missing = [f"{source}:{event}" for source, event in required if event not in rows[source]["events"]]
+        missing = [f"{source}:{event}" for source, event in required
+                   if source not in rows or event not in rows[source]["events"]]
         if missing:
             raise SystemExit("Missing protected audit events: " + ", ".join(missing))
 

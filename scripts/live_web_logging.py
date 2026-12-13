@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from collect_live_logging import (
     MARKERS,
+    compose_log_sources,
     compose_services,
     config_secrets,
     log_out,
@@ -44,7 +45,9 @@ def main():
         finally:
             connection.close()
 
-    markers = {**MARKERS, **config_secrets(compose_services(compose))}
+    services = compose_services(compose)
+    sources = compose_log_sources(services)
+    markers = {**MARKERS, **config_secrets(services)}
     if args.failure == "proxy":
         session = str(uuid.uuid4())
     else:
@@ -84,7 +87,7 @@ def main():
             reply["expected_content"] = status == 200 and json.loads(body).get("content", "").strip() == "OK"
         print(json.dumps(reply))
         logs = {}
-        for service in ("backend", "frontend", "postgres"):
+        for service in sources:
             result = run(compose, "logs", "--no-log-prefix", "--since", since, service)
             row = summarize(service, log_out(result) if not result.returncode else "",
                             result.returncode == 0, case_markers)
@@ -98,10 +101,10 @@ def main():
         if case in ("web_success", "model_unavailable"):
             expected_events.append(("backend", "acp_prompt"))
         if (
-            identifiers is None
+            (args.failure != "proxy" and not (identifiers and identifiers.get("web_session")))
             or not reply["expected_status"]
             or not reply.get("expected_content", True)
-            or any(row["disclosures"] for row in (reply, *logs.values()))
+            or any(not row["available"] or row["disclosures"] for row in (reply, *logs.values()))
             or any(event not in logs[service]["events"] for service, event in expected_events)
         ):
             failures.append(case)

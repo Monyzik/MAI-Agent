@@ -11,7 +11,8 @@ Telegram-бот и тестовая модель. Используйте одн�
 смените loopback-порты до запуска. Каждый прогон создаёт временные проекты
 со своими именами. Обработчик завершения удаляет только эти проекты, их
 временные тома, сети, локальные образы и каталог с `audit.env`.
-Сохраняйте итоговые сводки за пределами этого каталога.
+Сохраняйте итоговые сводки за пределами этого каталога. Для прогона на
+другом коммите задайте `AUDIT_PROTECTED_REF` перед созданием снимков.
 
 ~~~bash
 set -eu
@@ -40,7 +41,7 @@ trap cleanup_audit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 baseline_ref=e1c425e0e0d0014153de9c8bc419c2426bc049ec
-protected_ref=$(git rev-parse "${AUDIT_PROTECTED_REF:-HEAD}")
+protected_ref=$(git rev-parse --verify "${AUDIT_PROTECTED_REF:-24aa52212146a0c0afd3f0cc4b4b3713b4c7f8cc}^{commit}")
 mkdir "$audit/baseline" "$audit/protected"
 git archive "$baseline_ref" | tar -xf - -C "$audit/baseline"
 git archive "$protected_ref" | tar -xf - -C "$audit/protected"
@@ -164,10 +165,16 @@ python3 "$repo/scripts/collect_live_logging.py" --since "$start" -- "${baseline[
 "${baseline[@]}" stop
 preflight 18372 "${protected[@]}"
 "${protected[@]}" up -d --build --wait > "$audit/protected-start.log" 2>&1
-# Перед текстом задайте новый start. Для фото укажите telegram_photo,
-# для документа — telegram_document_rejected.
+# Перед каждым сообщением задайте новый start.
+# Проверка текста.
 python3 "$repo/scripts/collect_live_logging.py" --protected --since "$start" \
   --require-event backend:telegram_text --require-event backend:telegram_reply -- "${protected[@]}"
+# Проверка фото.
+python3 "$repo/scripts/collect_live_logging.py" --protected --since "$start" \
+  --require-event backend:telegram_photo --require-event backend:telegram_reply -- "${protected[@]}"
+# Проверка документа.
+python3 "$repo/scripts/collect_live_logging.py" --protected --since "$start" \
+  --require-event backend:telegram_document_rejected -- "${protected[@]}"
 ~~~
 
 ## Сбой Telegram API внутри обработки сообщения
