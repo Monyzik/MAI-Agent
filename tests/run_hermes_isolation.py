@@ -174,7 +174,7 @@ assert r.status_code == 502 and "location" not in r.headers, r.text
                 if len(result["telegram"]) >= 2:
                     break
                 time.sleep(1)
-            assert result["telegram"] == [["sendMessage", ["chat_id", "text"], True]] * 2, result
+            assert result["telegram"] == [["sendMessage", ["chat_id", "link_preview_options", "text"], True]] * 2, result
             assert {WEB_IMAGE_SIZE, TELEGRAM_IMAGE_SIZE} <= {tuple(size) for size in result["images"]}, result
             assert result["model"] >= 10, result
             assert result["public"] == ["/orders/deadlines/"], result

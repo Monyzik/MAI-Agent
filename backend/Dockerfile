@@ -17,6 +17,7 @@ RUN useradd --uid 10001 --create-home hermes \
 FROM runtime AS hermes
 # Keep the shipped profile independent of the writable Hermes state volume.
 COPY hermes-profile /opt/hermes-profile
+COPY app/chat_links.py /opt/hermes-profile/plugins/model-providers/custom/chat_links.py
 COPY app/__init__.py app/hermes_isolation.py ./app/
 
 FROM runtime AS hermes-egress

@@ -174,10 +174,12 @@ async def verify_mcp(own_database):
         )
         fis = await client.call_tool("get_synthetic_ege_results", {"candidate_id": "SYN-1001"})
         require(
-            isinstance(fis.data, dict)
-            and fis.data.get("candidate_id") == "SYN-1001"
-            and bool(fis.data.get("results")),
-            "MCP FIS tool did not return the synthetic fixture",
+            fis.data == {"results": [
+                {"subject": "Математика профильная", "year": 2026, "score": 92},
+                {"subject": "Русский язык", "year": 2026, "score": 88},
+                {"subject": "Физика", "year": 2026, "score": 100},
+            ]},
+            "MCP FIS tool did not return only the synthetic scores",
         )
     print("MCP: sql_query contract and FIS read verified")
 

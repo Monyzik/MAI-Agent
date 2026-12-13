@@ -121,8 +121,8 @@ async def telegram(token: str, method: str, request: Request):
     payload = await request.json()
     if method == "getUpdates":
         updates = [
-            {"update_id": 1, "message": {"chat": {"id": 100}, "text": "TEST_TELEGRAM_TEXT"}},
-            {"update_id": 2, "message": {"chat": {"id": 100}, "caption": "TEST_TELEGRAM_IMAGE",
+            {"update_id": 1, "message": {"chat": {"id": 100, "type": "private"}, "text": "TEST_TELEGRAM_TEXT"}},
+            {"update_id": 2, "message": {"chat": {"id": 100, "type": "private"}, "caption": "TEST_TELEGRAM_IMAGE",
                                         "photo": [{"file_id": "test",
                                                    "file_size": len(fixture_png(TELEGRAM_IMAGE_SIZE))}]}},
         ]
@@ -132,6 +132,7 @@ async def telegram(token: str, method: str, request: Request):
         return {"ok": True, "result": result}
     if method == "getFile":
         return {"ok": True, "result": {"file_path": "photos/test.png"}}
+    assert payload.get("link_preview_options") == {"is_disabled": True}
     observations["telegram"].append([method, sorted(payload), payload.get("text") == TEXT_REPLY])
     return {"ok": True, "result": {}}
 

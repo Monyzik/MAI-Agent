@@ -11,7 +11,9 @@ from fastapi.responses import StreamingResponse
 MODEL_ORIGIN = "https://api-ai.mai.ru"
 MCP_URL = "http://127.0.0.1:8000/mcp"
 MCP_SOCKET = "/run/mai-mcp/backend.sock"
-MCP_HEADERS = ("accept", "content-type", "mcp-protocol-version", "mcp-session-id", "last-event-id")
+MCP_HEADERS = (
+    "accept", "content-type", "mcp-protocol-version", "mcp-session-id", "last-event-id", "x-mai-turn",
+)
 RESPONSE_HEADERS = ("content-type", "content-encoding", "mcp-session-id", "retry-after")
 MAX_MODEL_REQUEST_BYTES = 48 * 1024 * 1024
 

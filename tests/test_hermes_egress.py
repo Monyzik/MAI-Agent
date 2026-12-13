@@ -30,7 +30,8 @@ def test_model_key_is_added_only_to_the_fixed_https_model_route(monkeypatch):
         response = client.post(
             "/v1/chat/completions",
             json={"model": "demo", "stream": True},
-            headers={"Authorization": "Bearer placeholder", "X-Api-Key": "caller-key"},
+            headers={"Authorization": "Bearer placeholder", "X-Api-Key": "caller-key",
+                     "X-MAI-Turn": "synthetic-turn"},
         )
         assert response.text == "data: [DONE]\n\n"
         assert client.get("/v1/models").status_code == 502
@@ -38,7 +39,8 @@ def test_model_key_is_added_only_to_the_fixed_https_model_route(monkeypatch):
         assert client.post("/upload", content="synthetic-file").status_code == 404
         response = client.post(
             "/mcp", json={"jsonrpc": "2.0"}, headers={"Mcp-Session-Id": "previous",
-                                                      "Authorization": "Bearer placeholder"}
+                                                      "Authorization": "Bearer placeholder",
+                                                      "X-MAI-Turn": "synthetic-turn"}
         )
         assert response.headers["mcp-session-id"] == "test"
 
@@ -49,7 +51,9 @@ def test_model_key_is_added_only_to_the_fixed_https_model_route(monkeypatch):
     ]
     assert all(item[2]["x-api-key"] == "synthetic-model-key" for item in seen[:2])
     assert all("authorization" not in item[2] for item in seen)
+    assert all("x-mai-turn" not in item[2] for item in seen[:2])
     assert "x-api-key" not in seen[2][2]
+    assert seen[2][2]["x-mai-turn"] == "synthetic-turn"
     assert seen[2][2]["mcp-session-id"] == "previous"
 
 

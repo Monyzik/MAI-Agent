@@ -1,17 +1,37 @@
 """MAI model reasoning compatibility and the allowed native ACP tools."""
 
 import sys
+from pathlib import Path
+from runpy import run_path
 from typing import Any
 from urllib.parse import urlparse
 
 import toolsets
+from agent.transports.chat_completions import ChatCompletionsTransport
 from providers import register_provider
 from providers.base import ProviderProfile
 from utils import base_url_host_matches
 
+# The image ships the shared backend policy alongside this profile plugin.
+public_chat_links = run_path(str(Path(__file__).with_name("chat_links.py")))["public_chat_links"]
+
 MAI_HOST = "api-ai.mai.ru"
 MAI_GATEWAY = "http://127.0.0.1:8080/v1"
 NATIVE_ACP_TOOLS = ("memory", "session_search", "todo")
+
+
+# Hermes 0.19.0 persists messages before its transform_llm_output hook.
+# Normalize the visible assistant text before it enters the conversation.
+def _install_mai_response_link_filter() -> None:
+    normalize_response = ChatCompletionsTransport.normalize_response
+
+    def normalize(self, response, **kwargs):
+        result = normalize_response(self, response, **kwargs)
+        if isinstance(result.content, str):
+            result.content = public_chat_links(result.content)
+        return result
+
+    ChatCompletionsTransport.normalize_response = normalize
 
 
 def _limit_acp_tools() -> None:
@@ -31,6 +51,7 @@ def _limit_acp_tools() -> None:
 
 
 _limit_acp_tools()
+_install_mai_response_link_filter()
 
 
 def _looks_like_ollama_endpoint(base_url: str | None) -> bool:
