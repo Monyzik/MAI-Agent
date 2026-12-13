@@ -7,11 +7,9 @@ the Hermes gateway's Telegram polling is not used.
 """
 
 import asyncio
-import base64
 import logging
 import ssl
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -20,6 +18,9 @@ from sqlalchemy import select
 from sqlalchemy import update as sql_update
 from sqlalchemy.orm import Session
 
+from app.chat_images import ChatImageTooLarge, InvalidChatImage, prepare_chat_image
+from app.chat_links import public_chat_links
+from app.chat_privacy import SCORE_IMAGE_INSTRUCTION, minimize_chat_input, needs_score_image_crop
 from app.config import get_settings
 from app.db import SessionLocal
 from app.hermes_client import (
@@ -32,14 +33,6 @@ from app.safe_logging import log_event
 from app.telegram_checkpoint import read_checkpoint, save_checkpoint
 
 logger = logging.getLogger(__name__)
-
-IMAGE_MIME_BY_SUFFIX = {
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".png": "image/png",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-}
 
 
 def _telegram_ssl_context() -> ssl.SSLContext:
@@ -91,13 +84,20 @@ class TelegramService:
             return data
 
     async def _send(self, token: str, chat_id: str, text: str) -> None:
+        text = public_chat_links(text)
         while text:
             end = min(len(text), 4000)
             if end < len(text):
                 split = max(text.rfind("\n", 2000, end), text.rfind(" ", 2000, end))
                 if split >= 0:
                     end = split + 1
-            await self._post(token, "sendMessage", {"chat_id": chat_id, "text": text[:end]})
+            await self._post(
+                token, "sendMessage", {
+                    "chat_id": chat_id,
+                    "text": text[:end],
+                    "link_preview_options": {"is_disabled": True},
+                }
+            )
             text = text[end:]
 
     async def _process_updates(
@@ -262,6 +262,11 @@ class TelegramService:
         message = update.get("message") or {}
         chat = message.get("chat") or {}
         chat_id = str(chat.get("id", ""))
+        if not chat_id:
+            return
+        if chat.get("type") != "private":
+            await self._send(token, chat_id, "Откройте личный чат с ботом, чтобы обратиться к агенту.")
+            return
         text = str(message.get("text", "")).strip()
         photos = message.get("photo") or []
         if photos:
@@ -279,7 +284,7 @@ class TelegramService:
             )
             await self._handle_photo(token, chat_id, photos, caption)
             return
-        if message.get("document") and chat_id:
+        if message.get("document"):
             log_event(
                 logger,
                 logging.INFO,
@@ -293,7 +298,7 @@ class TelegramService:
             )
             await self._send(token, chat_id, "Пока поддерживаются только текст и изображения.")
             return
-        if not chat_id or not text:
+        if not text:
             log_event(
                 logger,
                 logging.INFO,
@@ -406,9 +411,12 @@ class TelegramService:
             return path, response.content
 
     async def _handle_photo(
-        self, token: str, chat_id: str, photos: list[dict[str, Any]], caption: str
+        self, token: str, chat_id: str, photos: list[dict[str, Any]], caption: str,
     ) -> None:
         if not chat_id or not photos:
+            return
+        if needs_score_image_crop(caption):
+            await self._send(token, chat_id, SCORE_IMAGE_INSTRUCTION)
             return
         largest = max(photos, key=lambda item: int(item.get("file_size", 0)))
         if int(largest.get("file_size") or 0) > get_settings().max_image_size_bytes:
@@ -444,8 +452,12 @@ class TelegramService:
             )
             await self._send(token, chat_id, "Не удалось получить изображение.")
             return
-        file_path, content = downloaded
-        if len(content) > get_settings().max_image_size_bytes:
+        _, content = downloaded
+        try:
+            content_blocks = await asyncio.to_thread(
+                prepare_chat_image, content, get_settings().max_image_size_bytes
+            )
+        except ChatImageTooLarge:
             log_event(
                 logger,
                 logging.INFO,
@@ -456,9 +468,7 @@ class TelegramService:
             )
             await self._send(token, chat_id, "Изображение слишком большое.")
             return
-        filename = Path(file_path).name[:255]
-        mime = IMAGE_MIME_BY_SUFFIX.get(Path(filename).suffix.lower(), "image/jpeg")
-        if mime not in {"image/jpeg", "image/png", "image/webp", "image/gif"}:
+        except InvalidChatImage:
             log_event(
                 logger,
                 logging.INFO,
@@ -468,12 +478,8 @@ class TelegramService:
                 reason_code="unsupported_image_mime",
                 has_image=True,
             )
-            await self._send(token, chat_id, "Не поддерживаемый тип изображения.")
+            await self._send(token, chat_id, "Изображение повреждено или его формат не поддерживается.")
             return
-        content_blocks = {
-            "data": base64.b64encode(content).decode("ascii"),
-            "mime_type": mime,
-        }
         await self._answer_user_message(
             token,
             chat_id,
@@ -496,12 +502,15 @@ class TelegramService:
                 if session_ids is None:
                     raise HermesUnavailableError("Telegram session unavailable")
                 app_session_id, hermes_session_id = session_ids
-                prompt_text = with_image_instruction(text) if has_image else text
+                prompt_text = minimize_chat_input(text)
+                if has_image:
+                    prompt_text = with_image_instruction(prompt_text)
                 response, used_hermes_session_id = await hermes_manager.prompt(
                     app_session_id,
                     hermes_session_id,
                     prompt_text,
                     content_blocks=content_blocks,
+                    confirmation_actor=chat_id,
                 )
         except (TimeoutError, HermesUnavailableError) as exc:
             duration_ms = int((datetime.now(UTC) - t0).total_seconds() * 1000)
