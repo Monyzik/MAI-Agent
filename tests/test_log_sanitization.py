@@ -406,30 +406,106 @@ def test_failed_telegram_delivery_retains_retry_status(caplog):
     assert "PRIVATE" not in caplog.text
 
 
-def test_acp_executor_error_text_is_not_a_chat_answer(caplog):
+@pytest.mark.parametrize("full_path", [False, True])
+def test_hermes_launcher_uses_safe_entrypoint_for_installed_executable(monkeypatch, tmp_path, full_path):
+    import sys
+    import sysconfig
     from types import SimpleNamespace
+
+    from app import hermes_client
+
+    installed = tmp_path / "hermes-acp"
+    monkeypatch.setattr(sysconfig, "get_path", lambda name: str(tmp_path))
+    monkeypatch.setattr(
+        hermes_client,
+        "get_settings",
+        lambda: SimpleNamespace(
+            acp_transport="stdio",
+            hermes_command=str(installed) if full_path else "hermes-acp",
+            hermes_cwd=str(tmp_path),
+        ),
+    )
+    spawn = AsyncMock(side_effect=OSError("PRIVATE_FAILURE"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    with pytest.raises(HermesUnavailableError):
+        asyncio.run(HermesClientManager()._start("session", None))
+    command = spawn.await_args.args
+    assert command[0] == sys.executable
+    assert command[1].endswith("/safe_acp.py")
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_acp_prompt_uses_rpc_status_not_response_text(caplog, failed):
+    from types import SimpleNamespace
+
+    from acp import RequestError
 
     manager = HermesClientManager()
     messages = []
+    answer = "Error: так начинается пример для документации"
 
-    async def fail(**kwargs):
-        messages.append("Error: PRIVATE_PAYLOAD")
+    async def prompt(**kwargs):
+        if failed:
+            raise RequestError.internal_error({"detail": "PRIVATE_PAYLOAD"})
+        messages.append(answer)
         return SimpleNamespace(stop_reason="end_turn")
 
     entry = SimpleNamespace(
         callbacks=SimpleNamespace(messages=messages),
         session_id="PRIVATE_ACP",
-        connection=SimpleNamespace(prompt=fail),
+        connection=SimpleNamespace(prompt=prompt),
         history=[],
     )
-    with (
-        patch.object(manager, "_open", return_value=entry),
-        pytest.raises(HermesUnavailableError) as caught,
-    ):
-        asyncio.run(manager.prompt("PRIVATE_WEB", "PRIVATE_ACP", "PRIVATE_PROMPT"))
-    assert not entry.history
-    assert "reason_code=model_failed" in caplog.text
-    assert "PRIVATE" not in caplog.text + str(caught.value)
+    with patch.object(manager, "_open", return_value=entry):
+        if failed:
+            with pytest.raises(HermesUnavailableError) as caught:
+                asyncio.run(manager.prompt("PRIVATE_WEB", "PRIVATE_ACP", "PRIVATE_PROMPT"))
+            assert not entry.history
+            assert "reason_code=prompt_failed" in caplog.text
+            assert "PRIVATE" not in caplog.text + str(caught.value)
+        else:
+            assert asyncio.run(manager.prompt("PRIVATE_WEB", "PRIVATE_ACP", "PRIVATE_PROMPT")) == (
+                answer,
+                "PRIVATE_ACP",
+            )
+            assert entry.history[-1] == {"role": "assistant", "content": answer}
+
+
+@pytest.mark.parametrize("failure", ["result", "exception", None])
+def test_safe_acp_distinguishes_structured_turn_failure(monkeypatch, failure):
+    from types import SimpleNamespace
+
+    from acp import RequestError
+    from acp_adapter.server import HermesACPAgent
+    from agent import turn_finalizer
+    from app.safe_acp import install_safe_prompt_errors
+    from run_agent import AIAgent
+
+    def run(agent):
+        if failure == "exception":
+            raise RuntimeError("PRIVATE_PAYLOAD")
+        if failure == "result":
+            return {"final_response": "PRIVATE_PAYLOAD", "failed": True}
+        return {"final_response": "Error: useful answer", "failed": False}
+
+    async def prompt(agent):
+        # Hermes copies the active context to the conversation worker.
+        result = await asyncio.to_thread(AIAgent.run_conversation, None)
+        agent.updates.append(result.get("final_response"))
+
+    monkeypatch.setattr(turn_finalizer, "finalize_turn", turn_finalizer.finalize_turn)
+    monkeypatch.setattr(AIAgent, "run_conversation", run)
+    monkeypatch.setattr(HermesACPAgent, "prompt", prompt)
+    install_safe_prompt_errors()
+    agent = SimpleNamespace(updates=[])
+    if failure:
+        with pytest.raises(RequestError) as caught:
+            asyncio.run(HermesACPAgent.prompt(agent))
+        assert agent.updates == [""]
+        assert "PRIVATE" not in str(caught.value)
+    else:
+        asyncio.run(HermesACPAgent.prompt(agent))
+        assert agent.updates == ["Error: useful answer"]
 
 
 def test_telegram_get_file_error_replies_safely_and_advances_queue(caplog):

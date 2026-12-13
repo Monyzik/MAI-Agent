@@ -15,6 +15,7 @@ import logging
 import os
 import shlex
 import sys
+import sysconfig
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -194,8 +195,18 @@ class HermesClientManager:
                 reason_code="empty_command",
             )
             raise HermesUnavailableError("HERMES_COMMAND is empty")
-        if command[0] == "hermes-acp":
-            command = [sys.executable, str(Path(__file__).with_name("safe_acp.py")), *command[1:]]
+        hermes_executable = Path(sysconfig.get_path("scripts"), "hermes-acp")
+        if command[0] != "hermes-acp" and Path(command[0]).resolve() != hermes_executable.resolve():
+            log_event(
+                logger,
+                logging.ERROR,
+                "acp_process_start",
+                channel="acp",
+                outcome="rejected",
+                reason_code="unsupported_command",
+            )
+            raise HermesUnavailableError("HERMES_COMMAND must select the installed hermes-acp")
+        command = [sys.executable, str(Path(__file__).with_name("safe_acp.py")), *command[1:]]
         cwd = Path(settings.hermes_cwd).resolve()
         if not cwd.is_dir():
             log_event(
@@ -454,27 +465,6 @@ class HermesClientManager:
                 )
                 return "", entry.session_id
             answer = "".join(entry.callbacks.messages).strip()
-            # ACP 0.19 can report executor exceptions as an end_turn text chunk.
-            if answer.startswith(
-                (
-                    "Error:",
-                    "API call failed after ",
-                    "Invalid API response after ",
-                    "Billing or credits exhausted:",
-                    "Model generated invalid tool call:",
-                    "I apologize, but I encountered an error",
-                    "I apologize, but I encountered repeated errors",
-                )
-            ):
-                log_event(
-                    logger,
-                    logging.ERROR,
-                    "acp_prompt",
-                    channel="acp",
-                    outcome="error",
-                    reason_code="model_failed",
-                )
-                raise HermesUnavailableError("Hermes response unavailable")
             if answer:
                 entry.history.append({"role": "user", "content": text})
                 entry.history.append({"role": "assistant", "content": answer})
