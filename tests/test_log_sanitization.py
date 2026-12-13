@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from datetime import date
+from io import BytesIO
 from unittest.mock import AsyncMock, call, patch
 
 import pytest
@@ -9,6 +10,7 @@ from app.hermes_client import HermesClientManager, HermesUnavailableError
 from app.safe_logging import sanitize_fields
 from app.telegram_service import TelegramService
 from fastmcp.exceptions import ToolError
+from PIL import Image
 
 
 def test_allowlist_drops_sensitive_and_unknown_fields() -> None:
@@ -65,7 +67,7 @@ def test_telegram_logs_success_rejection_and_error_without_dialog_or_secrets(
                 secret_token,
                 {
                     "update_id": 101,
-                    "message": {"chat": {"id": 777001}, "text": secret_dialog},
+                    "message": {"chat": {"id": 777001, "type": "private"}, "text": secret_dialog},
                 },
             )
         )
@@ -78,7 +80,7 @@ def test_telegram_logs_success_rejection_and_error_without_dialog_or_secrets(
                 {
                     "update_id": 102,
                     "message": {
-                        "chat": {"id": 777001},
+                        "chat": {"id": 777001, "type": "private"},
                         "document": {"file_name": "anketa_secret.pdf"},
                     },
                 },
@@ -101,7 +103,7 @@ def test_telegram_logs_success_rejection_and_error_without_dialog_or_secrets(
                 secret_token,
                 {
                     "update_id": 103,
-                    "message": {"chat": {"id": 777001}, "text": secret_dialog},
+                    "message": {"chat": {"id": 777001, "type": "private"}, "text": secret_dialog},
                 },
             )
         )
@@ -147,28 +149,18 @@ def test_mcp_tools_logs_success_rejection_and_error_without_applicant_data(
         patch.object(mcp_tools, "FisSessionLocal", return_value=DummyContext()),
         patch.object(
             mcp_tools,
-            "search_synthetic_candidates",
-            return_value={
-                "match_count": 1,
-                "ambiguous": False,
-                "matches": [
-                    {
-                        "candidate_id": "SYN-9001",
-                        "full_name": secret_name,
-                        "date_of_birth": secret_dob,
-                        "results": [
-                            {"subject": "Математика", "year": 2026, "score": 94}
-                        ],
-                    }
-                ],
-            },
+            "_lookup_scores",
+            return_value=(
+                {"results": [{"subject": "Математика", "year": 2026, "score": 94}]},
+                None,
+            ),
         ),
     ):
         search_fn(secret_name, secret_dob)
 
     # 2. Rejected path (multi-statement SQL)
     with pytest.raises(ValueError):
-        sql_fn(f"{secret_sql}; DROP TABLE applicants")
+        sql_fn(f"{secret_sql}; SELECT 1")
 
     # 3. Error path (DB execution failure)
     with (
@@ -189,7 +181,7 @@ def test_mcp_tools_logs_success_rejection_and_error_without_applicant_data(
     assert secret_name not in logs
     assert "2007-09-10" not in logs
     assert "SYN-9001" not in logs
-    assert "DROP TABLE" not in logs
+    assert "SELECT 1" not in logs
     assert "applicants" not in logs
 
 
@@ -202,6 +194,7 @@ def test_acp_client_logs_rejection_without_payload(
         patch("app.hermes_client.get_settings") as mock_settings,
         pytest.raises(HermesUnavailableError),
     ):
+        mock_settings.return_value.acp_socket = None
         mock_settings.return_value.acp_transport = "http"
         mock_settings.return_value.hermes_max_processes = 4
         asyncio.run(manager.start_session("sess-acp-1"))
@@ -279,8 +272,10 @@ def test_photo_caption_and_errors(case, caplog):
     marker = "AUDIT_PRIVATE_PHOTO"
     caplog.set_level(logging.INFO)
     service = TelegramService()
-    photo = {"file_id": marker, "file_size": 10**10 if case == "too_large" else 4}
-    message = {"chat": {"id": 123456789}, "caption": marker, "photo": [photo]}
+    buffer = BytesIO()
+    Image.new("RGB", (4, 4), (0, 40, 100)).save(buffer, format="JPEG")
+    photo = {"file_id": marker, "file_size": 10**10 if case == "too_large" else len(buffer.getvalue())}
+    message = {"chat": {"id": 123456789, "type": "private"}, "caption": marker, "photo": [photo]}
     with (
         patch.object(service, "_send") as send,
         patch.object(
@@ -289,7 +284,7 @@ def test_photo_caption_and_errors(case, caplog):
         patch.object(
             service,
             "_download_file",
-            return_value=("x.jpg", b"data"),
+            return_value=("x.jpg", buffer.getvalue()),
             side_effect=httpx.ConnectError(marker) if case == "api" else None,
         ),
         patch(
@@ -392,7 +387,7 @@ def test_failed_telegram_delivery_retains_retry_status(caplog):
     error = httpx.HTTPStatusError(
         "PRIVATE_BODY", request=request, response=httpx.Response(503, request=request)
     )
-    update = {"update_id": 42, "message": {"chat": {"id": 101}, "text": "/help"}}
+    update = {"update_id": 42, "message": {"chat": {"id": 101, "type": "private"}, "text": "/help"}}
     with (
         patch.object(service, "_post", side_effect=error),
         patch("app.telegram_service.save_checkpoint") as save,
@@ -421,6 +416,7 @@ def test_hermes_launcher_uses_safe_entrypoint_for_installed_executable(monkeypat
         "get_settings",
         lambda: SimpleNamespace(
             acp_transport="stdio",
+            acp_socket=None,
             hermes_command=str(installed) if full_path else "hermes-acp",
             hermes_cwd=str(tmp_path),
         ),
@@ -455,6 +451,8 @@ def test_acp_prompt_uses_rpc_status_not_response_text(caplog, failed):
         session_id="PRIVATE_ACP",
         connection=SimpleNamespace(prompt=prompt),
         history=[],
+        mcp_token="synthetic-turn-token",
+        proposal=None,
     )
     with patch.object(manager, "_open", return_value=entry):
         if failed:
@@ -532,9 +530,9 @@ def test_telegram_get_file_error_replies_safely_and_advances_queue(caplog):
     updates = [
         {
             "update_id": 41,
-            "message": {"chat": {"id": 101}, "photo": [{"file_id": marker}], "caption": marker},
+            "message": {"chat": {"id": 101, "type": "private"}, "photo": [{"file_id": marker}], "caption": marker},
         },
-        {"update_id": 42, "message": {"chat": {"id": 101}, "document": {"file_name": marker}}},
+        {"update_id": 42, "message": {"chat": {"id": 101, "type": "private"}, "document": {"file_name": marker}}},
     ]
     with (
         patch(
