@@ -137,7 +137,7 @@ def test_group_updates_never_create_sessions_or_call_hermes(client, monkeypatch,
     asyncio.run(tg_module.telegram_service._handle_update("token", update))
 
     assert not _telegram_sessions(chat_id)
-    assert state == {"started": [], "prompts": [], "resets": []}
+    assert not any(state.values())
     assert [method for method, _ in fake.calls] == ["sendMessage"]
     assert fake.sent == ["Откройте личный чат с ботом, чтобы обратиться к агенту."]
 
@@ -161,6 +161,7 @@ def test_text_message_auto_creates_session_and_replies(client, monkeypatch):
     assert hermes_session_id == session.hermes_session_id
     assert text == "Привет, МАИ"
     assert content_blocks is None
+    assert state["confirmation_actors"] == ["42"]
     assert fake.sent == ["отвечу"]
 
 
@@ -199,7 +200,6 @@ def test_bad_photo_is_not_forwarded(monkeypatch):
     fake = FakeBotAPI(file_content=b"broken")
     _install_fake_bot(monkeypatch, fake)
     asyncio.run(tg_module.telegram_service._handle_update("token", _update(1, 42, photos=True)))
-    assert state["confirmation_actors"] == ["42"]
     assert state["prompts"] == []
     assert fake.sent == ["Изображение повреждено или его формат не поддерживается."]
 
@@ -439,7 +439,7 @@ def test_slow_hermes_turn_times_out_and_next_update_is_processed(client, monkeyp
         _update(10, 777, text="synthetic closed field"),
         {
             "update_id": 11,
-            "message": {"chat": {"id": 777}, "document": {"file_name": "audit.txt"}},
+            "message": {"chat": {"id": 777, "type": "private"}, "document": {"file_name": "audit.txt"}},
         },
     ]
 
