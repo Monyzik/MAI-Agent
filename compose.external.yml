@@ -38,7 +38,6 @@ services:
     image: ${COMPOSE_PROJECT_NAME}-backend
     environment:
       <<: *runtime-database-urls
-      MCP_PUBLIC_URL: http://127.0.0.1:8000/mcp
       MCP_LOOPBACK_ONLY: "true"
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]
     depends_on:
@@ -67,4 +66,3 @@ services:
         read_only: true
         bind:
           create_host_path: false
-

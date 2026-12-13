@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     own_database_url: str | None = None
     fis_database_url: str | None = None
     acp_transport: str = "stdio"
+    acp_socket: str | None = None
     hermes_command: str = "hermes-acp"
     hermes_cwd: str = "."
     acp_startup_timeout_seconds: int = 60
@@ -21,6 +22,7 @@ class Settings(BaseSettings):
     hermes_idle_timeout_seconds: int = Field(default=900, ge=1)
     mcp_public_url: str = "http://localhost:8000/mcp"
     mcp_loopback_only: bool = False
+    mcp_bridge_socket: str | None = None
     llm_base_url: str | None = Field(
         default=None, validation_alias=AliasChoices("LLM_BASE_URL", "QWEN_BASE_URL")
     )

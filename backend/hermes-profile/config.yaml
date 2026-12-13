@@ -1,9 +1,6 @@
 # =============================================================================
-# MAI-Agent container Hermes home (baked into the backend image at
-# /root/.hermes). Same shape as the host isolated profile
-# (%LOCALAPPDATA%\MAI-Agent\acp): ACP + MAI relay (DeepSeek, OpenAI-compatible).
-# No secrets here — the MAI API key comes from the OPENAI_API_KEY env var
-# (compose injects it; providers.mai.key_env points at it).
+# Managed Hermes ACP profile. The local OpenAI-compatible relay inserts the
+# model credential outside this container. key_env supplies an SDK placeholder.
 # =============================================================================
 
 # NOTE: provider must be the named custom provider (custom:mai) — hermes-agent
@@ -48,17 +45,10 @@ auxiliary:
     provider: custom:mai
     reasoning_effort: low
 
-# ACP exposes the native Hermes toolsets (terminal, files, code, memory,
-# history, planning). The effective list for the ACP adapter is set by the
-# custom provider plugin (plugins/model-providers/custom) — it re-scopes the
-# "hermes-acp" preset, because the adapter hardcodes that preset and ignores
-# this key. Keep the two in sync.
-# Backend operations are registered separately through the session's MCP connection.
+# Keep this list aligned with the custom plugin's ACP preset. Backend tools
+# are registered separately through the session's MCP connection.
 platform_toolsets:
   acp:
-    - terminal
-    - file
-    - code_execution
     - memory
     - session_search
     - todo
