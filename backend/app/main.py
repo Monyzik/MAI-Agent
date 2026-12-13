@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -7,10 +8,13 @@ from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from fastapi import FastAPI, HTTPException
 from sqlalchemy.exc import SQLAlchemyError
+from starlette.responses import Response
+from starlette.types import Receive, Scope, Send
 
 from app.config import get_settings
 from app.db import engine
 from app.hermes_client import hermes_manager
+from app.hermes_isolation import forward_backend_mcp
 from app.mcp_tools import mcp
 from app.routers import chat
 from app.telegram_service import telegram_service
@@ -28,11 +32,30 @@ mcp_app = mcp.http_app()
 
 
 @asynccontextmanager
+async def private_mcp_socket():
+    if not settings.mcp_bridge_socket:
+        yield
+        return
+    path = Path(settings.mcp_bridge_socket)
+    path.unlink(missing_ok=True)
+    server = await asyncio.start_unix_server(forward_backend_mcp, path)
+    try:
+        os.chown(path, -1, path.parent.stat().st_gid)
+        path.chmod(0o660)
+        async with server:
+            yield
+    finally:
+        server.close()
+        await server.wait_closed()
+        path.unlink(missing_ok=True)
+
+
+@asynccontextmanager
 async def lifespan(app: FastAPI):
     if settings.app_env == "test":
         yield
         return
-    async with mcp_app.lifespan(app):
+    async with mcp_app.lifespan(app), private_mcp_socket():
         await telegram_service.start()
         reaper = asyncio.create_task(hermes_manager.reap_idle(), name="mai-agent-hermes-reaper")
         try:
@@ -69,8 +92,16 @@ def readiness() -> dict[str, str]:
     return {"status": "ready"}
 
 
+async def local_mcp_app(scope: Scope, receive: Receive, send: Send) -> None:
+    peer = scope.get("client")
+    if scope["type"] == "http" and (peer is None or peer[0] not in {"127.0.0.1", "::1"}):
+        await Response(status_code=404)(scope, receive, send)
+        return
+    await mcp_app(scope, receive, send)
+
+
 try:
-    app.mount("/", mcp_app)
+    app.mount("/", local_mcp_app if (settings.mcp_loopback_only or settings.mcp_bridge_socket) else mcp_app)
 except AttributeError:
     # FastMCP versions without HTTP mounting can still run the registered tools separately.
     pass

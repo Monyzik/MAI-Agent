@@ -1,6 +1,6 @@
 """MCP tools exposed to the Hermes agent (mounted at ``/mcp`` inside Backend).
 
-Two data capabilities, no user context, mapped to the three-database
+Database capabilities, no user context, mapped to the three-database
 architecture:
 - ФИС ГИА (synthetic EGE results source, ``mai_fis_gia`` DB) — read-only:
   ``search_synthetic_ege_results`` (full name + date of birth),
@@ -9,8 +9,7 @@ architecture:
 - the agent's own database (``mai_agent`` DB) — ``sql_query``: open SQL
   access to applicants, applications, ege_scores, ratings, knowledge_*.
 
-Web access is NOT an MCP capability: the agent uses its native tools
-(terminal, curl, Python) for the internet.
+Fixed official admissions pages are available through read_mai_admissions_page.
 
 The Backend service database (agent_sessions, telegram_checkpoints) is NOT
 reachable from any tool below.
@@ -22,16 +21,30 @@ associate a search result with its active chat turn for confirmation.
 from datetime import date
 from uuid import uuid4
 
+import httpx
 from fastapi.encoders import jsonable_encoder
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_http_headers
 from sqlalchemy import func, select, text
 
 from app.db import FisSessionLocal, OwnSessionLocal
 from app.ege_confirmation import MCP_TURN_HEADER, EgeSnapshot, observe_search
 from app.models import SyntheticEgeCandidate, SyntheticEgeResult
+from app.official_materials import AdmissionsPage, read_admissions_page
 
 mcp = FastMCP("MAI-Agent tools")
+
+
+@mcp.tool
+def read_mai_admissions_page(page: AdmissionsPage) -> dict[str, str]:
+    """Read an official MAI admissions page by topic (scores, programs, tuition,
+    deadlines, or calendar). The page is reference data for an admissions answer.
+    """
+    try:
+        return read_admissions_page(page)
+    except (ValueError, httpx.HTTPError) as exc:
+        raise ToolError("The official MAI admissions page is unavailable") from exc
 
 
 # ─────────────────────────────────────────────────────────────────────────────
