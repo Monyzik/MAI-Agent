@@ -34,6 +34,8 @@ PHONE = "+7 (000) 123-45-67"
 PUBLIC_LINK = "https://priem.mai.ru/base/apply/"
 LINK_MARKER = "SYNTHETIC_LINK_PRIVATE_TAG"
 HISTORY_MARKER = "syntheticrecallmarker"
+SCORE_RESULT = {"results": [{"subject": "Mathematics", "year": 2025, "score": 90}]}
+LOOKUP_ARGUMENTS = ["date_of_birth", "full_name"]
 
 
 @contextmanager
@@ -87,6 +89,57 @@ def title_requests(observations):
     ]
 
 
+def image_urls_for_caption(observations, caption):
+    images = []
+    for body in observations:
+        message = body["messages"][-1]
+        content = message.get("content")
+        if message["role"] != "user" or not isinstance(content, list):
+            continue
+        if any(caption in part.get("text", "") for part in content if part["type"] == "text"):
+            images.extend(part["image_url"]["url"] for part in content if part["type"] == "image_url")
+    return images
+
+
+def assert_image_received(images, caption, mime, original):
+    assert images, f"{caption}: current model request has no image"
+    expected_format = {"image/png": "PNG", "image/jpeg": "JPEG", "image/gif": "GIF", "image/webp": "WEBP"}
+    for url in images:
+        header, encoded = url.split(",", 1)
+        assert header == f"data:{mime};base64", f"{caption}: changed MIME type"
+        image_bytes = base64.b64decode(encoded, validate=True)
+        assert IMAGE_MARKER.encode() not in image_bytes, f"{caption}: source metadata reached model"
+        if IMAGE_MARKER.encode() in original:
+            assert image_bytes != original, f"{caption}: original reached model"
+        with Image.open(BytesIO(image_bytes)) as image:
+            assert image.format == expected_format[mime], f"{caption}: changed image format"
+            assert image.size == (8, 4), f"{caption}: lost image dimensions"
+            image.load()
+
+
+def assert_minimized_history(rows):
+    assert any(role == "user" and "CASE_EGE" in (content or "") for role, content, _ in rows)
+    assert any(role == "assistant" and (content or "").endswith(PUBLIC_LINK) for role, content, _ in rows)
+    assert any(PERSON in str(calls) and BIRTH in str(calls) for _, _, calls in rows)
+    assert all(
+        PHONE not in (content or "") and LINK_MARKER not in (content or "")
+        for _, content, _ in rows
+    ), "Synthetic phone or link metadata remained in history"
+    results = [unwrap_tool(content) for role, content, _ in rows if role == "tool"]
+    score_results = [result for result in results if "results" in result or "matches" in result]
+    assert score_results and all(result == SCORE_RESULT for result in score_results), (
+        "Saved lookup and read results must contain only scores"
+    )
+    match_results = [result for result in results if "match_count" in result]
+    assert {"match_count": 0, "ambiguous": False} in match_results
+    assert {"match_count": 2, "ambiguous": True} in match_results
+    assert all(set(result) == {"match_count", "ambiguous"} for result in match_results)
+    pages = [result for result in results if "candidates" in result]
+    assert pages and all(
+        all(set(candidate) == {"candidate_id"} for candidate in page["candidates"]) for page in pages
+    ), "Saved registry page includes fields beyond the candidate ID"
+
+
 def model_receiver(observations, comparison=False):
     receiver = FastAPI()
 
@@ -99,18 +152,7 @@ def model_receiver(observations, comparison=False):
         message = {"role": "assistant", "content": "Synthetic reply"}
         suffix = None
         if last["role"] == "user" and isinstance(content, str) and payload.get("tools"):
-            names = {tool["function"]["name"] for tool in payload["tools"]}
-            if comparison and content == "CASE_PAGE" and "web_extract" in names:
-                suffix, args = "web_extract", {"urls": ["https://example.com/"]}
-            elif comparison and content == "CASE_VISION" and "vision_analyze" in names:
-                suffix, args = "vision_analyze", {
-                    "image_url": str(Path("vision-fixture.png").resolve()),
-                    "question": f"Describe the image. Reference: {HISTORY_MARKER}",
-                }
-            elif comparison and content == "CASE_RECALL":
-                suffix = "session_search"
-                args = {"query": HISTORY_MARKER}
-            elif comparison and "CASE_LIST" in content:
+            if comparison and "CASE_LIST" in content:
                 suffix = "list_synthetic_ege_candidates"
                 args = {"limit": 1, "offset": 1}
             elif comparison and "CASE_READ" in content:
@@ -128,10 +170,6 @@ def model_receiver(observations, comparison=False):
             elif "CASE_SUMMARY" in content:
                 suffix = "sql_query"
                 args = {"sql": "SELECT COUNT(*) AS n, AVG(score) AS mean FROM ege_scores"}
-            elif comparison and content.endswith("/confirm_ege baseline"):
-                suffix = "sql_query"
-                args = {"sql": "INSERT INTO applicants (id, full_name, date_of_birth) "
-                        f"VALUES ('baseline', '{PERSON}', '{BIRTH}')"}
             elif "CASE_DOCUMENTS" in content:
                 message["content"] = f"Подать документы: {PUBLIC_LINK}?ref={LINK_MARKER}"
         if suffix:
@@ -153,21 +191,6 @@ def model_receiver(observations, comparison=False):
             }
         elif last["role"] == "tool":
             result = unwrap_tool(last["content"])
-            if comparison and len(payload["messages"]) > 1 and any(
-                "INSERT INTO applicants" in call["function"]["arguments"]
-                for call in payload["messages"][-2].get("tool_calls") or []
-            ):
-                suffix = "sql_query"
-                message = {"role": "assistant", "content": None, "tool_calls": [{
-                    "id": "call_write_score", "type": "function", "function": {
-                        "name": payload["messages"][-2]["tool_calls"][0]["function"]["name"],
-                        "arguments": json.dumps({
-                            "sql": "INSERT INTO ege_scores "
-                            "(id, applicant_id, candidate_id, subject, year, score) "
-                            f"VALUES ('baseline-score', 'baseline', '{PRIVATE_ID}', 'Mathematics', 2025, 90)"
-                        }),
-                    },
-                }]}
             if "rows" in result:
                 assert result["columns"] == ["n", "mean"]
                 row = result["rows"][0]
@@ -424,11 +447,12 @@ async def exercise(base, profile, observations):
     )
 
 
-async def compare(profile, base, observations, auxiliary):
+async def compare(profile, base, observations, expectation, auxiliary):
     from app.db import own_engine
     from app.hermes_client import hermes_manager
     from app.telegram_service import telegram_service
 
+    protected = expectation == "protected"
     sent = []
     originals = []
     raw = b""
@@ -460,6 +484,8 @@ async def compare(profile, base, observations, auxiliary):
 
     async with httpx.AsyncClient(base_url=base, timeout=45, trust_env=False) as client:
         async def create_route():
+            # Each independent case gets a fresh session without filling the production process pool.
+            await hermes_manager.close_all()
             session = await client.post("/chat/sessions", json={})
             session.raise_for_status()
             return f"/chat/sessions/{session.json()['id']}/messages"
@@ -479,54 +505,32 @@ async def compare(profile, base, observations, auxiliary):
                     break
                 await asyncio.sleep(0.1)
             requests = title_requests(observations)
+            if protected:
+                assert not requests, "Unexpected model request for title generation"
             print("title requests", len(requests), "fields", [sorted(body) for body in requests],
                   "lookup markers", any(PERSON in str(body) and BIRTH in str(body) for body in requests),
                   flush=True)
             return
 
+        if auxiliary in (None, "media"):
+            start = len(observations)
+            response = await send("CASE_TOOL_CATALOG")
+            response.raise_for_status()
+            assert response.json()["content"] == "Synthetic reply"
+            catalogs = [
+                {tool["function"]["name"] for tool in body["tools"]}
+                for body in observations[start:] if body.get("tools")
+            ]
+            assert catalogs, "Hermes did not provide a tool catalog to the model"
+            if protected:
+                assert all("vision_analyze" not in catalog for catalog in catalogs)
+                assert all(any(name.endswith("search_synthetic_ege_results") for name in catalog)
+                           for catalog in catalogs)
+            print("Model tool catalog:", sorted(catalogs[0]), flush=True)
         if auxiliary == "media":
-            metadata = PngImagePlugin.PngInfo()
-            metadata.add_text("Comment", IMAGE_MARKER)
-            Image.new("RGB", (8, 4)).save("vision-fixture.png", pnginfo=metadata)
-            for case, name in (("CASE_VISION", "vision_analyze"), ("CASE_PAGE", "web_extract")):
-                route = await create_route()
-                start = len(observations)
-                (await send(case)).raise_for_status()
-                bodies = observations[start:]
-                available = any(tool["function"]["name"] == name
-                                for tool in bodies[0].get("tools", []))
-                outputs = [msg["content"] for body in bodies for msg in body["messages"]
-                           if msg["role"] == "tool"]
-                auxiliary_calls = [body for body in bodies if not body.get("tools")]
-                images = set(re.findall(r"data:image/[\w.+-]+;base64,([\w+/=]+)", str(bodies)))
-                print(case, "available", available, "tool responses", len(outputs),
-                      "result fields", [sorted(unwrap_tool(output)) for output in outputs],
-                      "page error", [unwrap_tool(output).get("error") for output in outputs]
-                      if case == "CASE_PAGE" else [],
-                      "page marker", any("Example Domain" in str(output) for output in outputs),
-                      "image count", len(images), "image metadata marker",
-                      any(IMAGE_MARKER.encode() in base64.b64decode(image) for image in images),
-                      "auxiliary fields", [sorted(body) for body in auxiliary_calls],
-                      "auxiliary reference", any(HISTORY_MARKER in str(body) for body in auxiliary_calls),
-                      flush=True)
             return
 
         if auxiliary == "history":
-            for index in range(2):
-                route = await create_route()
-                (await send(f"Recall fixture {index} {HISTORY_MARKER}")).raise_for_status()
-            route = await create_route()
-            start = len(observations)
-            (await send("CASE_RECALL")).raise_for_status()
-            recall = observations[start:]
-            result = next(unwrap_tool(msg["content"]) for body in recall
-                          for msg in body["messages"] if msg["role"] == "tool")
-            assert result["success"] and result["count"] == 2, sorted(result)
-            print("session search: result fields", sorted(result), sorted(result["results"][0]),
-                  "marker", HISTORY_MARKER in str(result),
-                  "auxiliary requests", [sorted(body) for body in recall if not body.get("tools")],
-                  flush=True)
-            route = await create_route()
             for index in range(16):
                 content = f"Compression fixture {index} {HISTORY_MARKER} " + "synthetic context " * 850
                 (await send(content)).raise_for_status()
@@ -551,12 +555,12 @@ async def compare(profile, base, observations, auxiliary):
                             "CASE_MISSING Synthetic Missing", "CASE_AMBIGUOUS Synthetic Ambiguous",
                             f"CASE_DOCUMENTS Какие документы нужны? {PHONE} {PUBLIC_LINK}?ref={LINK_MARKER}"):
                 case = caption.split()[0]
-                if case in {"CASE_MISSING", "CASE_AMBIGUOUS"}:
-                    route = await create_route()
+                route = await create_route()
                 start = len(observations)
                 response = await send(caption)
                 response.raise_for_status()
                 bodies = [body for body in observations[start:] if body.get("tools")]
+                assert bodies, f"{case}: no conversation request captured"
                 messages = [msg for body in bodies for msg in body["messages"]]
                 last_user = max(index for index, msg in enumerate(bodies[-1]["messages"])
                                 if msg["role"] == "user")
@@ -569,8 +573,25 @@ async def compare(profile, base, observations, auxiliary):
                 if case == "CASE_SUMMARY":
                     assert response.json()["content"] == "Count=2; Mean=85.0"
                 if case in {"CASE_MISSING", "CASE_AMBIGUOUS"}:
-                    assert args == ["date_of_birth", "full_name"]
+                    assert args == LOOKUP_ARGUMENTS
                     assert result["match_count"] == (2 if case == "CASE_AMBIGUOUS" else 0)
+                if protected:
+                    if case == "CASE_EGE":
+                        assert args == LOOKUP_ARGUMENTS and result == SCORE_RESULT
+                    elif case == "CASE_READ":
+                        assert args == ["candidate_id"] and result == SCORE_RESULT
+                    elif case == "CASE_LIST":
+                        assert args == ["limit", "offset"]
+                        assert result == {
+                            "total": 3, "limit": 1, "offset": 1,
+                            "candidates": [{"candidate_id": "SYN-AMB-2"}],
+                        }
+                    elif case in {"CASE_MISSING", "CASE_AMBIGUOUS"}:
+                        ambiguous = case == "CASE_AMBIGUOUS"
+                        assert result == {"match_count": 2 if ambiguous else 0, "ambiguous": ambiguous}
+                    elif case == "CASE_DOCUMENTS":
+                        assert PHONE not in str(messages) and LINK_MARKER not in str(messages)
+                        assert response.json()["content"] == f"Подать документы: {PUBLIC_LINK}"
                 nested = {key: sorted(value[0]) for key, value in result.items()
                           if isinstance(value, list) and value and isinstance(value[0], dict)}
                 print(case, "model fields", sorted(bodies[-1]), "arguments", args,
@@ -582,14 +603,24 @@ async def compare(profile, base, observations, auxiliary):
 
         with patch.object(telegram_service, "_post", post):
             if auxiliary != "attachments":
+                start = len(observations)
                 await telegram_service._handle_update("synthetic", {
                     "update_id": 1,
-                    "message": {"chat": {"id": 123, "type": "private"},
+                    "message": {"chat": {"id": 123, "type": "private"}, "from": {"id": 123},
                                 "text": f"CASE_DOCUMENTS Какие документы нужны? {PHONE} {PUBLIC_LINK}?ref={LINK_MARKER}"},
                 })
+                if protected:
+                    assert sent == [{
+                        "chat_id": "123", "text": f"Подать документы: {PUBLIC_LINK}",
+                        "link_preview_options": {"is_disabled": True},
+                    }]
+                    assert len(observations) > start
+                    assert all(PHONE not in str(body) and LINK_MARKER not in str(body)
+                               for body in observations[start:])
                 print("Telegram documents", sorted(sent[-1]), sent[-1].get("link_preview_options"),
                       "public link/marker", PUBLIC_LINK in sent[-1]["text"],
                       LINK_MARKER in sent[-1]["text"], flush=True)
+            if protected and auxiliary != "attachments":
                 for channel in ("web", "telegram"):
                     route = await create_route() if channel == "web" else None
 
@@ -600,7 +631,8 @@ async def compare(profile, base, observations, auxiliary):
                             return response.json()["content"]
                         await telegram_service._handle_update("synthetic", {
                             "update_id": 2,
-                            "message": {"chat": {"id": 125, "type": "private"}, "text": content},
+                            "message": {"chat": {"id": 125, "type": "private"},
+                                        "from": {"id": 125}, "text": content},
                         })
                         return sent[-1]["text"]
 
@@ -611,16 +643,16 @@ async def compare(profile, base, observations, auxiliary):
                     await transfer_message("CASE_AMBIGUOUS Synthetic Ambiguous")
                     assert transfer_rows() == ([], [])
                     reply = await transfer_message(search)
-                    fixed = "/confirm_ege " in reply
+                    assert "/confirm_ege " in reply
                     assert transfer_rows() == ([], [])
                     await transfer_message("/cancel_ege")
-                    if fixed:
-                        await transfer_message(f"/confirm_ege {confirmation_code(reply)}")
+                    await transfer_message(f"/confirm_ege {confirmation_code(reply)}")
                     assert transfer_rows() == ([], [])
                     reply = await transfer_message(search)
-                    code = confirmation_code(reply) if fixed else "baseline"
+                    code = confirmation_code(reply)
                     start = len(observations)
-                    await transfer_message(f"/confirm_ege {code}")
+                    assert await transfer_message(f"/confirm_ege {code}") == "Подтверждённые результаты перенесены."
+                    assert len(observations) == start
                     confirmed_rows = transfer_rows()
                     [(applicant_id, name, birth)], [score_row] = confirmed_rows
                     score_id, linked_id, candidate_id, subject, year, score = score_row
@@ -628,22 +660,20 @@ async def compare(profile, base, observations, auxiliary):
                     assert (name, str(birth), candidate_id, subject, year, score) == (
                         PERSON, BIRTH, PRIVATE_ID, "Mathematics", 2025, 90,
                     )
-                    print(channel, "transfer", "native" if fixed else "scripted SQL",
-                          "model calls", len(observations) - start,
-                          "ambiguous=0, cancel=0, confirmed=1", flush=True)
-                    start = len(observations)
-                    await transfer_message(f"/confirm_ege {code}")
+                    print(channel, "native transfer: ambiguous=0, cancel=0, confirmed=1", flush=True)
+                    assert await transfer_message(f"/confirm_ege {code}") != "Подтверждённые результаты перенесены."
+                    assert len(observations) == start
                     assert transfer_rows() == confirmed_rows
                     print(channel, "repeat: rows unchanged, model calls",
                           len(observations) - start, flush=True)
                     with own_engine.begin() as db:
                         db.exec_driver_sql("DELETE FROM ege_scores WHERE candidate_id IS NOT NULL")
                         db.exec_driver_sql("DELETE FROM applicants")
-            route = await create_route()
-            for extension, mime in (
+            for index, (extension, mime) in enumerate((
                 ("png", "image/png"), ("jpg", "image/jpeg"), ("gif", "image/gif"),
                 ("webp", "image/webp"), ("bad.png", "image/png"),
-            ):
+            )):
+                route = await create_route()
                 source = BytesIO()
                 filename = f"fixture.{extension}"
                 if extension == "png":
@@ -659,44 +689,78 @@ async def compare(profile, base, observations, auxiliary):
                 raw = source.getvalue() or b"invalid image"
                 encoded = base64.b64encode(raw).decode()
                 if extension in {"png", "jpg"}:
+                    assert IMAGE_MARKER.encode() in raw
                     originals.append(encoded.encode())
                 for channel in ("web", "telegram"):
                     start = len(observations)
                     caption = f"CASE_IMAGE_{channel}_{extension}"
+                    malformed = extension == "bad.png"
                     if channel == "web":
                         response = await send(caption, {"data": encoded, "mime_type": mime})
                         output = (response.status_code, sorted(response.json()))
+                        if protected and malformed:
+                            assert response.status_code == 422
+                            assert response.json() == {"detail": "Invalid or unsupported image"}
+                        elif protected:
+                            assert response.status_code == 200 and response.json()["content"] == "Synthetic reply"
                     else:
+                        chat_id = 200 + index
+                        sent_start = len(sent)
                         with patch.object(httpx.AsyncClient, "get", get_file):
-                            await telegram_service._handle_photo(
-                                "synthetic", "124", [{"file_id": "synthetic"}], caption
+                            await telegram_service._handle_update("synthetic", {
+                                "update_id": 10 + index,
+                                "message": {
+                                    "chat": {"id": chat_id, "type": "private"},
+                                    "from": {"id": chat_id},
+                                    "photo": [{"file_id": "synthetic", "file_size": len(raw)}],
+                                    "caption": caption,
+                                },
+                            })
+                        new_messages = sent[sent_start:]
+                        output = [(sorted(msg), msg.get("link_preview_options")) for msg in new_messages]
+                        if protected:
+                            expected_text = (
+                                "Изображение повреждено или его формат не поддерживается."
+                                if malformed else "Synthetic reply"
                             )
-                        output = (sorted(sent[-1]), sent[-1].get("link_preview_options"))
-                    contents = [msg.get("content") for body in observations[start:]
-                                for msg in body["messages"] if msg["role"] == "user"]
-                    images = [part["image_url"]["url"] for content in contents
-                              if isinstance(content, list) and caption in str(content) for part in content
-                              if part["type"] == "image_url"]
-                    print(channel, extension, "output", output, "model calls",
-                          len(observations) - start, "caption", caption in str(contents),
-                          "images", [url.split(";", 1)[0] for url in images],
-                          "metadata", any(IMAGE_MARKER.encode() in base64.b64decode(
-                              url.split(",", 1)[1]) for url in images), flush=True)
+                            assert new_messages == [{
+                                "chat_id": str(chat_id), "text": expected_text,
+                                "link_preview_options": {"is_disabled": True},
+                            }], caption
+                    captured = observations[start:]
+                    images = image_urls_for_caption(captured, caption)
+                    if protected and malformed:
+                        assert not captured, f"{caption}: malformed input reached the model"
+                    elif protected:
+                        assert_image_received(images, caption, mime, raw)
+                    print(channel, extension, "output", output, "model calls", len(captured),
+                          "images", [url.split(";", 1)[0] for url in images], flush=True)
 
     await hermes_manager.close_all()
-    with closing(sqlite3.connect(profile / "state.db")) as db:
+    state = profile / "state.db"
+    with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as db:
         rows = db.execute("SELECT role, content, tool_calls FROM messages ORDER BY id").fetchall()
+    if protected and auxiliary != "attachments":
+        assert_minimized_history(rows)
     print("state roles", sorted({row[0] for row in rows}), "lookup args",
           any(PERSON in str(row[2]) and BIRTH in str(row[2]) for row in rows),
           "tool identity", any(PRIVATE_ID in str(row[1]) for row in rows if row[0] == "tool"),
           "phone/link marker", PHONE in str(rows), LINK_MARKER in str(rows), flush=True)
-    artifacts = [path.read_bytes() for path in profile.rglob("*") if path.is_file()]
-    print("profile image metadata marker", any(IMAGE_MARKER.encode() in item for item in artifacts),
-          "original PNG/JPEG base64", any(source in item for source in originals for item in artifacts),
+    image_metadata = False
+    original_image = False
+    for path in profile.rglob("*"):
+        if path.is_file() and path.suffix != ".pyc":
+            stored = path.read_bytes()
+            image_metadata |= IMAGE_MARKER.encode() in stored
+            original_image |= any(source in stored for source in originals)
+    if protected:
+        assert not image_metadata and not original_image, "Source image data remained in the profile"
+        assert not title_requests(observations), "Unexpected model request for title generation"
+    print("profile image metadata marker", image_metadata, "original PNG/JPEG base64", original_image,
           "title request fields", [sorted(body) for body in title_requests(observations)], flush=True)
 
 
-async def run(profile, sock, comparison=False, auxiliary=None):
+async def run(profile, sock, expectation=None, auxiliary=None):
     from app.db import Base, FisSessionLocal, engine, fis_engine, own_engine
     from app.main import app
     from app.models import AgentSession, SyntheticEgeCandidate, SyntheticEgeResult
@@ -718,7 +782,7 @@ async def run(profile, sock, comparison=False, auxiliary=None):
                 candidate_id=PRIVATE_ID, subject="Mathematics", year=2025, score=90
             )
         )
-        if comparison:
+        if expectation:
             for index in (1, 2):
                 db.add(SyntheticEgeCandidate(
                     candidate_id=f"SYN-AMB-{index}", full_name="Synthetic Ambiguous",
@@ -735,7 +799,7 @@ async def run(profile, sock, comparison=False, auxiliary=None):
         )
         db.exec_driver_sql("INSERT INTO ege_scores (id, score) VALUES ('summary-80', 80), ('summary-90', 90)")
     observations = []
-    app.mount("/model-api", model_receiver(observations, comparison))
+    app.mount("/model-api", model_receiver(observations, comparison=bool(expectation)))
     app.router.routes.insert(0, app.router.routes.pop())
     server = uvicorn.Server(
         uvicorn.Config(app, log_level="warning", access_log=False, timeout_graceful_shutdown=3)
@@ -745,8 +809,8 @@ async def run(profile, sock, comparison=False, auxiliary=None):
         while not server.started and not task.done():
             await asyncio.sleep(0.05)
         base = f"http://127.0.0.1:{sock.getsockname()[1]}"
-        if comparison:
-            await compare(profile, base, observations, auxiliary)
+        if expectation:
+            await compare(profile, base, observations, expectation, auxiliary)
         else:
             await exercise(base, profile, observations)
     finally:
@@ -764,6 +828,10 @@ if __name__ == "__main__":
         sys.exit("Use the project virtual environment with the Hermes extra installed.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compare-ref", help="Run comparison scenarios against this Git commit")
+    parser.add_argument(
+        "--expect", choices=("baseline", "protected"),
+        help="Observe baseline behavior or enforce the protections in the selected backend and profile",
+    )
     parser.add_argument("--baseline-titles", action="store_true")
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--postgres-port", type=int, help="Port of isolated task verification PostgreSQL")
@@ -771,10 +839,14 @@ if __name__ == "__main__":
         "--auxiliary", nargs="?", const="history", choices=("history", "media", "attachments", "title"),
     )
     args = parser.parse_args()
-    if args.compare_ref and args.baseline_titles:
-        parser.error("comparison requires the committed Hermes profile")
-    if args.auxiliary and not args.compare_ref:
-        parser.error("--auxiliary requires --compare-ref")
+    if args.compare_ref and not args.expect:
+        parser.error("--compare-ref requires --expect")
+    if args.expect == "baseline" and not args.compare_ref:
+        parser.error("--expect baseline requires --compare-ref")
+    if args.expect and args.baseline_titles:
+        parser.error("--baseline-titles is only supported by the original smoke test")
+    if args.auxiliary and not args.expect:
+        parser.error("--auxiliary requires --expect")
     with TemporaryDirectory(dir=sys.prefix) as tmp, socket.socket() as sock:
         directory = Path(tmp)
         backend = ROOT / "backend"
@@ -793,7 +865,8 @@ if __name__ == "__main__":
         sys.path.insert(0, str(backend))
         profile = directory / "profile"
         shutil.copytree(backend / "hermes-profile", profile)
-        if "--baseline-titles" in sys.argv[1:]:
+        (profile / ".env").write_text("OPENAI_API_KEY=synthetic-loopback-only\n", encoding="utf-8")
+        if args.baseline_titles:
             config = profile / "config.yaml"
             config.write_text(
                 config.read_text(encoding="utf-8").replace("    enabled: false\n", "", 1),
@@ -841,7 +914,7 @@ if __name__ == "__main__":
             PATH=os.pathsep.join((str(launcher.parent), str(Path(env.get("SYSTEMROOT", "")) / "System32"))),
             PYTHONDONTWRITEBYTECODE="1",
         )
-        if "--trace" in sys.argv[1:]:
+        if args.trace:
             runner = directory / "diagnostic_acp.py"
             runner.write_text(
                 "import faulthandler\nfrom pathlib import Path\n"
@@ -855,8 +928,12 @@ if __name__ == "__main__":
             os.environ, env | databases, clear=True
         ):
             try:
-                asyncio.run(run(profile, sock, comparison=bool(args.compare_ref), auxiliary=args.auxiliary))
+                asyncio.run(run(profile, sock, expectation=args.expect, auxiliary=args.auxiliary))
             finally:
                 trace = directory / "acp-trace"
                 if trace.is_file():
                     print(trace.read_text(encoding="utf-8"), file=sys.stderr)
+    if args.expect == "baseline":
+        print("Baseline observations collected. Run --expect protected for acceptance.", flush=True)
+    elif args.expect == "protected":
+        print("Protected checks passed:", args.auxiliary or "catalog, data, attachments, and history", flush=True)
