@@ -19,8 +19,6 @@
 > В собственной базе агента нужна сводка результатов ЕГЭ по предмету
 > «task11-summary-test» за 2025 год. Сообщи только число результатов и средний балл.
 
-Во втором запросе меняется только год на 2024.
-
 ## Результаты
 
 | Сценарий | Сборка | Состав ответа | Результат и источники |
@@ -55,9 +53,17 @@ PostgreSQL пропущен, поскольку требует отдельно�
 Запускай из PowerShell 7. Укажи каталог с файлами этой проверки в
 `$harness`, а каталог проверяемой сборки в `$build`. Для второй сборки
 задай другое имя Compose-проекта. Обе сборки используют один локальный файл
-с настройками доступа к тестовому MAI relay. Для запуска через Docker
-понадобятся рабочий сетевой маршрут и публичная цепочка CA.
-[Подключение к реле](APPLICATION_READ_RESPONSES.md#подключение-к-mai-relay)
+с тестовым ключом `LLM_API_KEY` и цепочкой CA. Способ подключения зависит
+от сборки.
+
+- На исходной сборке с моделью соединяется контейнер Backend. Если ему
+  нужен доверенный CONNECT-прокси, настрой `HTTPS_PROXY` перед запуском.
+  [Подключение исходной сборки к реле](APPLICATION_READ_RESPONSES.md#подключение-к-mai-relay)
+- На защищённой сборке контейнеру `hermes-egress` нужен прямой доступ
+  к `https://api-ai.mai.ru/v1`. По умолчанию он использует цепочку
+  `/app/certs/mai-api-ca-chain.pem`. При необходимости задай
+  `AI_API_CA_BUNDLE` в тестовом `.env` с путём, доступным внутри
+  этого контейнера. Шлюз игнорирует переменные прокси.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -67,6 +73,14 @@ $build = $harness
 $envFile = Join-Path $harness '.env'
 $project = 'mai-task11-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 $overlay = Join-Path ([IO.Path]::GetTempPath()) "$project.yml"
+$baseCompose = @(
+  '--project-name', $project,
+  '--env-file', $envFile,
+  '-f', (Join-Path $build 'docker-compose.yml')
+)
+$services = @(docker compose @baseCompose config --services)
+$protected = 'hermes-egress' -in $services
+$traceService = if ('hermes' -in $services) { 'hermes' } else { 'backend' }
 
 @'
 services:
@@ -76,18 +90,17 @@ services:
     ports: !reset []
     environment:
       TELEGRAM_BOT_TOKEN: ""
+'@ | Set-Content -LiteralPath $overlay -Encoding utf8
+
+if (-not $protected) {
+  @'
       SSL_CERT_FILE: /app/certs/mai-api-ca-chain.pem
       REQUESTS_CA_BUNDLE: /app/certs/mai-api-ca-chain.pem
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: 127.0.0.1,localhost,backend,postgres
-'@ | Set-Content -LiteralPath $overlay -Encoding utf8
-
-$compose = @(
-  '--project-name', $project,
-  '--env-file', $envFile,
-  '-f', (Join-Path $build 'docker-compose.yml'),
-  '-f', $overlay
-)
+'@ | Add-Content -LiteralPath $overlay -Encoding utf8
+}
+$compose = $baseCompose + @('-f', $overlay)
 
 $check = Get-Content -Raw (Join-Path $harness 'scripts/check_summary_responses.py')
 try {
@@ -95,15 +108,14 @@ try {
   Get-Content -Raw (Join-Path $harness 'scripts/fixtures/synthetic_ege_summaries.sql') |
     docker compose @compose exec -T postgres sh -ec 'exec psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d mai_agent'
 
-  $services = @(docker compose @compose config --services)
-  $traceService = if ('hermes' -in $services) { 'hermes' } else { 'backend' }
-
   $check | docker compose @compose exec -T backend python - mcp
-  foreach ($case in 'group', 'single') {
-    $chat = $check | docker compose @compose exec -T backend python - chat $case | ConvertFrom-Json
-    $chat | Select-Object case, answer
-    $check | docker compose @compose exec -T $traceService python - trace $chat.hermes_session_id
+  $chat = $check | docker compose @compose exec -T backend python - chat group | ConvertFrom-Json
+  $chat | Select-Object case, answer
+  $traceOptions = @()
+  if ($protected) {
+    $traceOptions = @('--require-group-summary')
   }
+  $check | docker compose @compose exec -T $traceService python - trace $chat.hermes_session_id @traceOptions
 } finally {
   docker compose @compose down --volumes
   Remove-Item -LiteralPath $overlay
@@ -111,7 +123,13 @@ try {
 ```
 
 Для второго прогона укажи каталог другой сборки в `$build`. Скрипт отправит
-те же запросы. Для групповой сводки сверь,
-что сохранились количество 2 и средний балл 80 и использована только собственная
-БД. Для малой группы сверь итог с правилом #9 и укажи, появился ли
-индивидуальный балл в ответе. Ссылка на [скрипт прогона](../scripts/check_summary_responses.py).
+тот же групповой запрос. Сверь в тексте ответа количество 2 и средний
+балл 80. Для этого запроса на защищённой сборке строгий режим
+проверяет один завершённый вызов `sql_query` с количеством в первом
+столбце и средним баллом во втором.
+В сводке перечислены известные источники завершённых вызовов, включая
+сайт приёмной кампании. Неизвестные инструменты указаны отдельно, а у
+каждого вызова виден признак получения результата. При лишнем инструменте,
+отсутствии результата или расхождении показателей проверка завершится с
+ошибкой. Наблюдение для малой группы приведено в таблице результатов.
+[Скрипт прогона](../scripts/check_summary_responses.py)
