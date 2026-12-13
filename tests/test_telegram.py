@@ -62,7 +62,7 @@ def _install_fake_bot(monkeypatch, fake: FakeBotAPI):
 
 
 def _mock_hermes(monkeypatch, hermes_session_id="hermes-tg-1"):
-    state = {"started": [], "prompts": [], "resets": []}
+    state = {"started": [], "prompts": [], "resets": [], "confirmation_actors": []}
 
     async def fake_start(session_id):
         state["started"].append(session_id)
@@ -72,8 +72,11 @@ def _mock_hermes(monkeypatch, hermes_session_id="hermes-tg-1"):
         state["resets"].append(session_id)
         return f"{hermes_session_id}-reset{len(state['resets'])}"
 
-    async def fake_prompt(session_id, hermes_session_id, text, content_blocks=None):
+    async def fake_prompt(
+        session_id, hermes_session_id, text, content_blocks=None, *, confirmation_actor=""
+    ):
         state["prompts"].append((session_id, hermes_session_id, text, content_blocks))
+        state["confirmation_actors"].append(confirmation_actor)
         return "отвечу", hermes_session_id
 
     monkeypatch.setattr(hermes_manager, "start_session", fake_start)
@@ -196,6 +199,7 @@ def test_bad_photo_is_not_forwarded(monkeypatch):
     fake = FakeBotAPI(file_content=b"broken")
     _install_fake_bot(monkeypatch, fake)
     asyncio.run(tg_module.telegram_service._handle_update("token", _update(1, 42, photos=True)))
+    assert state["confirmation_actors"] == ["42"]
     assert state["prompts"] == []
     assert fake.sent == ["Изображение повреждено или его формат не поддерживается."]
 
