@@ -177,6 +177,22 @@ def test_phone_is_preserved_when_needed_for_contact_request():
     )
 
 
+def test_web_masks_labeled_document_numbers_before_prompt(client, monkeypatch):
+    _mock_hermes(monkeypatch)
+    session_id = client.post("/chat/sessions", json={}).json()["id"]
+
+    response = client.post(
+        f"/chat/sessions/{session_id}/messages",
+        json={"content": "Паспорт РФ: 00 00 № 000000. СНИЛС: 000-000-000 00. Номер заявки 0000000000."},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["content"] == (
+        "answered:Паспорт РФ: [номер паспорта скрыт]. "
+        "СНИЛС: [СНИЛС скрыт]. Номер заявки 0000000000."
+    )
+
+
 def test_delete_session(client, monkeypatch):
     state = _mock_hermes(monkeypatch)
     session_id = client.post("/chat/sessions", json={}).json()["id"]
