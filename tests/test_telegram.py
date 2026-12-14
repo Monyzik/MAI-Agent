@@ -62,7 +62,7 @@ def _install_fake_bot(monkeypatch, fake: FakeBotAPI):
 
 
 def _mock_hermes(monkeypatch, hermes_session_id="hermes-tg-1"):
-    state = {"started": [], "prompts": [], "resets": []}
+    state = {"started": [], "prompts": [], "resets": [], "confirmation_actors": []}
 
     async def fake_start(session_id):
         state["started"].append(session_id)
@@ -72,8 +72,11 @@ def _mock_hermes(monkeypatch, hermes_session_id="hermes-tg-1"):
         state["resets"].append(session_id)
         return f"{hermes_session_id}-reset{len(state['resets'])}"
 
-    async def fake_prompt(session_id, hermes_session_id, text, content_blocks=None):
+    async def fake_prompt(
+        session_id, hermes_session_id, text, content_blocks=None, *, confirmation_actor=""
+    ):
         state["prompts"].append((session_id, hermes_session_id, text, content_blocks))
+        state["confirmation_actors"].append(confirmation_actor)
         return "отвечу", hermes_session_id
 
     monkeypatch.setattr(hermes_manager, "start_session", fake_start)
@@ -83,7 +86,7 @@ def _mock_hermes(monkeypatch, hermes_session_id="hermes-tg-1"):
 
 
 def _update(update_id: int, chat_id: int, text: str | None = None, photos: bool = False):
-    message: dict = {"chat": {"id": chat_id}, "message_id": update_id}
+    message: dict = {"chat": {"id": chat_id, "type": "private"}, "message_id": update_id}
     if text is not None:
         message["text"] = text
     if photos:
@@ -120,6 +123,25 @@ def test_start_creates_session_and_greets(client, monkeypatch):
     assert fake.sent[-1] == "MAI-Agent готов к работе. Напишите вопрос."
 
 
+@pytest.mark.parametrize("text, photos", [("Вопрос о баллах", False), (None, True)])
+def test_group_updates_never_create_sessions_or_call_hermes(client, monkeypatch, text, photos):
+    import asyncio
+
+    state = _mock_hermes(monkeypatch)
+    fake = FakeBotAPI()
+    _install_fake_bot(monkeypatch, fake)
+    chat_id = -123
+    update = _update(1, chat_id, text, photos)
+    update["message"]["chat"]["type"] = "supergroup"
+
+    asyncio.run(tg_module.telegram_service._handle_update("token", update))
+
+    assert not _telegram_sessions(chat_id)
+    assert not any(state.values())
+    assert [method for method, _ in fake.calls] == ["sendMessage"]
+    assert fake.sent == ["Откройте личный чат с ботом, чтобы обратиться к агенту."]
+
+
 def test_text_message_auto_creates_session_and_replies(client, monkeypatch):
     state = _mock_hermes(monkeypatch)
     fake = FakeBotAPI()
@@ -139,6 +161,7 @@ def test_text_message_auto_creates_session_and_replies(client, monkeypatch):
     assert hermes_session_id == session.hermes_session_id
     assert text == "Привет, МАИ"
     assert content_blocks is None
+    assert state["confirmation_actors"] == ["42"]
     assert fake.sent == ["отвечу"]
 
 
@@ -389,3 +412,48 @@ def test_new_command_end_to_end_with_real_manager(client, monkeypatch):
     # The next message landed in the NEW Hermes session.
     assert second_hermes_id == f"hermes-real-{connections[1].number}"
     assert first_hermes_id == f"hermes-real-{connections[0].number}"
+
+
+def test_slow_hermes_turn_times_out_and_next_update_is_processed(client, monkeypatch, caplog):
+    import asyncio
+
+    _mock_hermes(monkeypatch)
+    fake = FakeBotAPI()
+    _install_fake_bot(monkeypatch, fake)
+    monkeypatch.setattr(
+        tg_module, "get_settings", lambda: SimpleNamespace(telegram_response_timeout_seconds=0.01)
+    )
+    cancelled = False
+
+    async def slow_prompt(*args, **kwargs):
+        nonlocal cancelled
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled = True
+
+    monkeypatch.setattr(hermes_manager, "prompt", slow_prompt)
+    checkpoints = []
+    monkeypatch.setattr(tg_module, "save_checkpoint", lambda *args: checkpoints.append(args))
+    updates = [
+        _update(10, 777, text="synthetic closed field"),
+        {
+            "update_id": 11,
+            "message": {"chat": {"id": 777, "type": "private"}, "document": {"file_name": "audit.txt"}},
+        },
+    ]
+
+    async def process():
+        return await asyncio.wait_for(
+            tg_module.telegram_service._process_updates("token", "bot", updates, 10, 0), 2
+        )
+
+    assert asyncio.run(process()) == (12, 0)
+    assert cancelled
+    assert checkpoints == [("bot", 11, 0), ("bot", 12, 0)]
+    assert fake.sent == [
+        "Агент не успел ответить. Попробуйте ещё раз.",
+        "Пока поддерживаются только текст и изображения.",
+    ]
+    assert "reason_code=response_timeout" in caplog.text
+    assert "synthetic closed field" not in caplog.text

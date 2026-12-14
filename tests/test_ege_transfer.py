@@ -46,7 +46,8 @@ def isolated_own_engine(tmp_path):
         admin.dispose()
 
 
-def test_confirmed_transfer_over_mcp(monkeypatch, isolated_own_engine):
+@pytest.mark.parametrize("isolated_acp", [False, True], ids=["stdio", "unix-socket"])
+def test_confirmed_transfer_over_mcp(monkeypatch, isolated_own_engine, isolated_acp):
     own_engine = isolated_own_engine
     monkeypatch.setattr(mcp_tools, "OwnSessionLocal", sessionmaker(bind=own_engine))
     with own_engine.begin() as db:
@@ -96,10 +97,12 @@ def test_confirmed_transfer_over_mcp(monkeypatch, isolated_own_engine):
         entries = {}
         for session in ("web-a", "web-b"):
             entries[session] = HermesProcess(
-                SimpleNamespace(returncode=None),
+                None if isolated_acp else SimpleNamespace(returncode=None),
                 SimpleNamespace(prompt=AsyncMock()),
                 HermesCallbacks(),
                 session,
+                stream=SimpleNamespace(is_closing=lambda: False) if isolated_acp else None,
+                reader=SimpleNamespace(at_eof=lambda: False) if isolated_acp else None,
             )
         manager._processes.update(entries)
         monkeypatch.setattr(

@@ -1,6 +1,6 @@
 """MCP tools exposed to the Hermes agent (mounted at ``/mcp`` inside Backend).
 
-Two data capabilities, no user context, mapped to the three-database
+Database capabilities, no user context, mapped to the three-database
 architecture:
 - ФИС ГИА (synthetic EGE results source, ``mai_fis_gia`` DB) — read-only:
   ``search_synthetic_ege_results`` (full name + date of birth),
@@ -9,8 +9,7 @@ architecture:
 - the agent's own database (``mai_agent`` DB) — ``sql_query``: open SQL
   access to applicants, applications, ege_scores, ratings, knowledge_*.
 
-Web access is NOT an MCP capability: the agent uses its native tools
-(terminal, curl, Python) for the internet.
+Fixed official admissions pages are available through read_mai_admissions_page.
 
 The Backend service database (agent_sessions, telegram_checkpoints) is NOT
 reachable from any tool below.
@@ -19,19 +18,65 @@ There are no user profiles. An opaque transport header lets the Backend
 associate a search result with its active chat turn for confirmation.
 """
 
+import logging
 from datetime import date
+from time import monotonic
 from uuid import uuid4
 
+import httpx
 from fastapi.encoders import jsonable_encoder
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_http_headers
+from fastmcp.server.middleware import Middleware
+from pydantic import ValidationError
 from sqlalchemy import func, select, text
 
 from app.db import FisSessionLocal, OwnSessionLocal
 from app.ege_confirmation import MCP_TURN_HEADER, EgeSnapshot, observe_search
 from app.models import SyntheticEgeCandidate, SyntheticEgeResult
+from app.official_materials import AdmissionsPage, read_admissions_page
+from app.safe_logging import log_event
 
-mcp = FastMCP("MAI-Agent tools")
+logger = logging.getLogger(__name__)
+
+
+class SafeToolValidation(Middleware):
+    async def on_call_tool(self, context, call_next):
+        try:
+            return await call_next(context)
+        except ValidationError:
+            log_event(
+                logger,
+                logging.INFO,
+                "mcp_tool_call",
+                channel="mcp",
+                outcome="rejected",
+                reason_code="invalid_arguments",
+            )
+            raise ToolError("Invalid tool arguments") from None
+
+
+mcp = FastMCP("MAI-Agent tools", middleware=[SafeToolValidation()], mask_error_details=True)
+
+
+class InvalidToolInput(ToolError, ValueError):
+    """Public validation failure, also understood by direct Python callers."""
+
+
+class CandidateNotFound(InvalidToolInput):
+    """A fixed public message, never the requested candidate identifier."""
+
+
+@mcp.tool
+def read_mai_admissions_page(page: AdmissionsPage) -> dict[str, str]:
+    """Read an official MAI admissions page by topic (scores, programs, tuition,
+    deadlines, or calendar). The page is reference data for an admissions answer.
+    """
+    try:
+        return read_admissions_page(page)
+    except (ValueError, httpx.HTTPError) as exc:
+        raise ToolError("The official MAI admissions page is unavailable") from exc
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -64,9 +109,7 @@ def _matching_candidates(db, full_name: str, date_of_birth: date) -> list[Synthe
         raise ValueError("Full name is required")
     alternate = alternate_full_name_order(needle)
     candidates = db.scalars(
-        select(SyntheticEgeCandidate).where(
-            SyntheticEgeCandidate.date_of_birth == date_of_birth
-        )
+        select(SyntheticEgeCandidate).where(SyntheticEgeCandidate.date_of_birth == date_of_birth)
     )
     matched = []
     for candidate in candidates:
@@ -115,10 +158,47 @@ def search_synthetic_ege_results(full_name: str, date_of_birth: date) -> dict[st
     offering a choice of records. This tool never writes to the agent database.
     For summaries of existing agent data, use sql_query instead.
     """
-    with FisSessionLocal() as db:
-        result, snapshot = _lookup_scores(db, full_name, date_of_birth)
+    started_at = monotonic()
+    try:
+        with FisSessionLocal() as db:
+            payload, snapshot = _lookup_scores(db, full_name, date_of_birth)
+    except ValueError:
+        log_event(
+            logger,
+            logging.INFO,
+            "mcp_tool_call",
+            channel="mcp",
+            outcome="rejected",
+            reason_code="invalid_arguments",
+            tool_name="search_synthetic_ege_results",
+            duration_ms=int((monotonic() - started_at) * 1000),
+        )
+        raise ToolError("Invalid search arguments") from None
+    except Exception:  # noqa: BLE001 - sanitize at the framework boundary
+        log_event(
+            logger,
+            logging.ERROR,
+            "mcp_tool_call",
+            channel="mcp",
+            outcome="error",
+            reason_code="database_error",
+            tool_name="search_synthetic_ege_results",
+            duration_ms=int((monotonic() - started_at) * 1000),
+        )
+        raise ToolError("Database operation failed. Please retry later.") from None
     observe_search(get_http_headers().get(MCP_TURN_HEADER), snapshot)
-    return result
+    log_event(
+        logger,
+        logging.INFO,
+        "mcp_tool_call",
+        channel="mcp",
+        outcome="success",
+        tool_name="search_synthetic_ege_results",
+        match_count=payload.get("match_count", 1),
+        ambiguous=payload.get("ambiguous", False),
+        duration_ms=int((monotonic() - started_at) * 1000),
+    )
+    return payload
 
 
 @mcp.tool
@@ -132,23 +212,51 @@ def list_synthetic_ege_candidates(limit: int = 100, offset: int = 0) -> dict[str
         limit: maximum number of candidates per page (default 100, max 500).
         offset: zero-based offset of the first candidate of the page.
     """
+    started_at = monotonic()
     rows_limit = max(1, min(int(limit or 100), 500))
-    with FisSessionLocal() as db:
-        total_count = db.scalar(select(func.count(SyntheticEgeCandidate.candidate_id)))
-        rows = db.scalars(
-            select(SyntheticEgeCandidate.candidate_id)
-            .order_by(SyntheticEgeCandidate.candidate_id)
-            .limit(rows_limit)
-            .offset(max(0, int(offset or 0)))
+    safe_offset = max(0, int(offset or 0))
+    try:
+        with FisSessionLocal() as db:
+            total_count = db.scalar(select(func.count(SyntheticEgeCandidate.candidate_id)))
+            rows = db.scalars(
+                select(SyntheticEgeCandidate.candidate_id)
+                .order_by(SyntheticEgeCandidate.candidate_id)
+                .limit(rows_limit)
+                .offset(safe_offset)
+            )
+            payload = jsonable_encoder(
+                {
+                    "total": int(total_count or 0),
+                    "limit": rows_limit,
+                    "offset": safe_offset,
+                    "candidates": [{"candidate_id": candidate_id} for candidate_id in rows],
+                }
+            )
+    except Exception:  # noqa: BLE001 - sanitize at the framework boundary
+        log_event(
+            logger,
+            logging.ERROR,
+            "mcp_tool_call",
+            channel="mcp",
+            outcome="error",
+            reason_code="database_error",
+            tool_name="list_synthetic_ege_candidates",
+            duration_ms=int((monotonic() - started_at) * 1000),
         )
-        return jsonable_encoder(
-            {
-                "total": int(total_count or 0),
-                "limit": rows_limit,
-                "offset": max(0, int(offset or 0)),
-                "candidates": [{"candidate_id": candidate_id} for candidate_id in rows],
-            }
-        )
+        raise ToolError("Database operation failed. Please retry later.") from None
+    log_event(
+        logger,
+        logging.INFO,
+        "mcp_tool_call",
+        channel="mcp",
+        outcome="success",
+        tool_name="list_synthetic_ege_candidates",
+        row_count=len(payload["candidates"]),
+        limit=rows_limit,
+        offset=safe_offset,
+        duration_ms=int((monotonic() - started_at) * 1000),
+    )
+    return payload
 
 
 @mcp.tool
@@ -161,14 +269,61 @@ def get_synthetic_ege_results(candidate_id: str) -> dict[str, object]:
     Args:
         candidate_id: the registry id of the person.
     """
-    candidate_id = (candidate_id or "").strip()
-    if not candidate_id:
-        raise ValueError("candidate_id is required")
-    with FisSessionLocal() as db:
-        candidate = db.get(SyntheticEgeCandidate, candidate_id)
-        if candidate is None:
-            raise ValueError(f"Candidate {candidate_id} not found in the synthetic registry")
-        return {"results": _candidate_scores(db, candidate_id)}
+    started_at = monotonic()
+    cleaned_id = (candidate_id or "").strip()
+    if not cleaned_id:
+        log_event(
+            logger,
+            logging.INFO,
+            "mcp_tool_call",
+            channel="mcp",
+            outcome="rejected",
+            reason_code="missing_candidate_id",
+            tool_name="get_synthetic_ege_results",
+            duration_ms=int((monotonic() - started_at) * 1000),
+        )
+        raise InvalidToolInput("candidate_id is required")
+    try:
+        with FisSessionLocal() as db:
+            candidate = db.get(SyntheticEgeCandidate, cleaned_id)
+            if candidate is None:
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "mcp_tool_call",
+                    channel="mcp",
+                    outcome="rejected",
+                    reason_code="candidate_not_found",
+                    tool_name="get_synthetic_ege_results",
+                    duration_ms=int((monotonic() - started_at) * 1000),
+                )
+                raise CandidateNotFound("Candidate not found in the synthetic registry")
+            payload = {"results": _candidate_scores(db, cleaned_id)}
+    except CandidateNotFound:
+        raise
+    except Exception:  # noqa: BLE001 - sanitize at the framework boundary
+        log_event(
+            logger,
+            logging.ERROR,
+            "mcp_tool_call",
+            channel="mcp",
+            outcome="error",
+            reason_code="database_error",
+            tool_name="get_synthetic_ege_results",
+            duration_ms=int((monotonic() - started_at) * 1000),
+        )
+        raise ToolError("Database operation failed. Please retry later.") from None
+    log_event(
+        logger,
+        logging.INFO,
+        "mcp_tool_call",
+        channel="mcp",
+        outcome="success",
+        tool_name="get_synthetic_ege_results",
+        row_count=len(payload["results"]),
+        duration_ms=int((monotonic() - started_at) * 1000),
+    )
+    return payload
 
 
 def store_confirmed_ege_results(snapshot: EgeSnapshot) -> bool:
@@ -314,6 +469,46 @@ def sql_query(sql: str, limit: int = 100) -> dict[str, object]:
         sql: the SQL statement to execute.
         limit: maximum number of rows to display for SELECT (default 100, max 500).
     """
-    statement = _validate_sql(sql)
-    with OwnSessionLocal() as db:
-        return run_sql(db, statement, limit)
+    started_at = monotonic()
+    try:
+        statement = _validate_sql(sql)
+    except ValueError as exc:
+        reason = "empty_sql" if "Empty" in str(exc) else "multiple_statements"
+        log_event(
+            logger,
+            logging.INFO,
+            "mcp_tool_call",
+            channel="mcp",
+            outcome="rejected",
+            reason_code=reason,
+            tool_name="sql_query",
+            duration_ms=int((monotonic() - started_at) * 1000),
+        )
+        raise InvalidToolInput(str(exc)) from None
+    try:
+        with OwnSessionLocal() as db:
+            payload = run_sql(db, statement, limit)
+    except Exception:  # noqa: BLE001 - sanitize at the framework boundary
+        log_event(
+            logger,
+            logging.ERROR,
+            "mcp_tool_call",
+            channel="mcp",
+            outcome="error",
+            reason_code="database_error",
+            tool_name="sql_query",
+            duration_ms=int((monotonic() - started_at) * 1000),
+        )
+        raise ToolError("Database operation failed. Please retry later.") from None
+    log_event(
+        logger,
+        logging.INFO,
+        "mcp_tool_call",
+        channel="mcp",
+        outcome="success",
+        tool_name="sql_query",
+        row_count=payload.get("row_count"),
+        affected_rows=payload.get("affected_rows"),
+        duration_ms=int((monotonic() - started_at) * 1000),
+    )
+    return payload
