@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db import SessionLocal
+from app.pii import mask_pii, sanitize_outgoing
 from app.hermes_client import (
     HermesUnavailableError,
     hermes_manager,
@@ -332,9 +333,10 @@ class TelegramService:
         content_blocks: dict[str, str] | None = None,
     ) -> None:
         t0 = datetime.now(UTC)
+        text, pii_stats = mask_pii(text)
         logger.info(
-            "Telegram answer start: chat=%s with_image=%s text=%r",
-            chat_id, content_blocks is not None, text[:120],
+            "Telegram answer start: chat=%s with_image=%s masked=%s text=%r",
+            chat_id, content_blocks is not None, pii_stats, text[:120],
         )
         session_ids = await self._ensure_session(chat_id)
         if session_ids is None:
@@ -371,6 +373,8 @@ class TelegramService:
         if not response:
             await self._send(token, chat_id, "Hermes вернул пустой ответ.")
             return
+        response, egress_stats = sanitize_outgoing(response)
+        logger.info("Telegram answer sanitized: chat=%s egress=%s", chat_id, egress_stats)
         await self._send(token, chat_id, response)
         logger.info(
             "Telegram answer complete in %.1fs: chat=%s",

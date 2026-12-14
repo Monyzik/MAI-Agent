@@ -8,6 +8,7 @@ back through the ACP ``session/load`` replay.
 
 import base64
 import binascii
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
@@ -19,8 +20,10 @@ from app.config import get_settings
 from app.db import get_db
 from app.hermes_client import HermesUnavailableError, hermes_manager, with_image_instruction
 from app.models import AgentSession
+from app.pii import mask_pii, sanitize_outgoing
 
 router = APIRouter(prefix="/chat", tags=["chat"])
+logger = logging.getLogger(__name__)
 
 _IMAGE_MIME_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
 
@@ -114,7 +117,8 @@ async def send_message(
         raise HTTPException(status_code=409, detail="Hermes session is not initialized")
 
     content_blocks = None
-    prompt_text = payload.content
+    safe_text, pii_stats = mask_pii(payload.content)
+    prompt_text = safe_text
     if payload.image is not None:
         if payload.image.mime_type.lower() not in _IMAGE_MIME_TYPES:
             raise HTTPException(status_code=422, detail="Unsupported image type")
@@ -125,7 +129,7 @@ async def send_message(
         if len(raw_size) > get_settings().max_image_size_bytes:
             raise HTTPException(status_code=413, detail="Image is too large")
         content_blocks = {"data": payload.image.data, "mime_type": payload.image.mime_type}
-        prompt_text = with_image_instruction(payload.content)
+        prompt_text = with_image_instruction(safe_text)
 
     try:
         response, used_hermes_session_id = await hermes_manager.prompt(
@@ -143,6 +147,11 @@ async def send_message(
     db.commit()
     if not response:
         raise HTTPException(status_code=502, detail="Hermes returned an empty response")
+    response, egress_stats = sanitize_outgoing(response)
+    logger.info(
+        "chat message sanitized: session=%s masked=%s egress=%s",
+        session_id, pii_stats, egress_stats,
+    )
     return {"role": "assistant", "content": response}
 
 
