@@ -229,6 +229,21 @@ def test_send_message_http_payload_disables_preview_and_sanitizes_url(monkeypatc
     }]
 
 
+def test_telegram_masks_document_numbers_in_photo_caption(client, monkeypatch, image_with_metadata):
+    import asyncio
+
+    state = _mock_hermes(monkeypatch)
+    _install_fake_bot(monkeypatch, FakeBotAPI(file_content=image_with_metadata("PNG")))
+    update = _update(1, 42, photos=True)
+    update["message"]["caption"] = "Паспорт 0000000000, СНИЛС 00000000000"
+
+    asyncio.run(tg_module.telegram_service._handle_update("token", update))
+
+    [(_, _, prompt_text, content_blocks)] = state["prompts"]
+    assert prompt_text == IMAGE_INLINE_INSTRUCTION + "Паспорт [номер паспорта скрыт], СНИЛС [СНИЛС скрыт]"
+    assert content_blocks is not None
+
+
 def test_two_chats_get_separate_sessions(client, monkeypatch):
     state = _mock_hermes(monkeypatch)
     fake = FakeBotAPI()
